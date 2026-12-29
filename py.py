@@ -2,6 +2,7 @@ import os
 import time
 import base64
 import json
+import threading
 from datetime import datetime, timezone, timedelta
 import cv2
 import face_recognition
@@ -33,11 +34,19 @@ def ph_now():
     """Return current datetime in Philippine Time (UTC+8)."""
     return datetime.now(PH_TZ)
 
-def ph_strftime(dt, fmt="%H:%M:%S"):
-    """Format a datetime in Philippine Time."""
+def ph_strftime(dt, fmt="%I:%M:%S %p"):
+    """Format a datetime in Philippine Time. Default is 12-hour with AM/PM."""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=PH_TZ)
     return dt.astimezone(PH_TZ).strftime(fmt)
+
+def ph_time_now():
+    """Current PH time as 12-hour string, e.g. '04:00:00 PM'."""
+    return ph_now().strftime("%I:%M:%S %p")
+
+def ph_date_now():
+    """Current PH date as YYYY-MM-DD."""
+    return ph_now().strftime("%Y-%m-%d")
 
 # --- API CONFIGURATION ---
 API_URL = "https://phronesis-pre-schooler.kesug.com/api.php"
@@ -100,7 +109,7 @@ checked_in_students = set()
 timed_out_students = set()
 completed_scan_keys = set()
 CACHE_FILE = "scanned_cache.json"
-today_date = ph_now().strftime("%Y-%m-%d")
+today_date = ph_date_now()
 
 # Cache of student names (populated when students are fetched)
 student_names = {}
@@ -124,7 +133,7 @@ def save_scanned_cache():
 # Helper function to sync attendance from database and reflect deleted records
 def sync_attendance_from_api(quiet=False):
     global checked_in_students, timed_out_students, completed_scan_keys, today_date
-    current_day = ph_now().strftime("%Y-%m-%d")
+    current_day = ph_date_now()
     if current_day != today_date:
         today_date = current_day
         checked_in_students = set()
@@ -473,7 +482,7 @@ def draw_controls_overlay(frame, banner_text=""):
     cv2.rectangle(frame, (0, 0), (w, 36), (25, 25, 25), -1)
     cv2.putText(
         frame,
-        f"Session: {curr_sess} | PH Time: {now_dt.strftime('%H:%M:%S')} | Mode: {current_mode}",
+        f"Session: {curr_sess} | PH Time: {now_dt.strftime('%I:%M:%S %p')} | Mode: {current_mode}",
         (12, 24),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.6,
@@ -568,6 +577,17 @@ last_scan_info = {
     "time_out": "",
     "timestamp": 0.0,
 }
+
+# --- SMOOTH SCANNING: BACKGROUND RECOGNITION + FACE CACHE ---
+_scan_lock = threading.Lock()
+_recognition_thread = None
+_latest_frame_for_recognition = None
+_latest_frame_lock = threading.Lock()
+_recognition_running = False
+
+# Face cache: remember recently seen faces to avoid re-encoding identical detections
+_face_cache = {}
+_FACE_CACHE_TTL = 0.75  # seconds
 
 def _get_student_display_name(student_id):
     """Best-effort display name: cached first_name + student_id."""
@@ -764,6 +784,7 @@ INDEX_HTML = """
 let currentMode = "AUTO";
 let overlayHideTimer = null;
 let lastScanTimestamp = 0;
+let serverPhTime = "";
 
 function showToast(msg) {
   const t = document.getElementById("toast");
@@ -893,23 +914,38 @@ function showResultOverlay(info) {
   }, 10000);
 }
 
-// Live PH clock in the overlay top bar
-setInterval(() => {
-  const now = new Date();
-  // Convert to Philippine Time explicitly
-  const ph = new Date(now.getTime() + (now.getTimezoneOffset() * 60000) + (8 * 3600000));
-  const hh = String(ph.getHours()).padStart(2, "0");
-  const mm = String(ph.getMinutes()).padStart(2, "0");
-  const ss = String(ph.getSeconds()).padStart(2, "0");
+// Use the server-provided PH time (12-hour format) for the overlay clock.
+// Falls back to the browser's own PH conversion if the server hasn't responded yet.
+function updateClock() {
   const el = document.getElementById("roClock");
-  if (el) el.textContent = "PH " + hh + ":" + mm + ":" + ss;
-}, 1000);
+  if (!el) return;
+  if (serverPhTime) {
+    el.textContent = "PH " + serverPhTime;
+  } else {
+    // Convert browser time to PH time (UTC+8)
+    const now = new Date();
+    const phMs = now.getTime() + (now.getTimezoneOffset() * 60000) + (8 * 3600000);
+    const ph = new Date(phMs);
+    let h = ph.getHours();
+    const ampm = h >= 12 ? "PM" : "AM";
+    h = h % 12; if (h === 0) h = 12;
+    const hh = String(h).padStart(2, "0");
+    const mm = String(ph.getMinutes()).padStart(2, "0");
+    const ss = String(ph.getSeconds()).padStart(2, "0");
+    el.textContent = "PH " + hh + ":" + mm + ":" + ss + " " + ampm;
+  }
+}
+
+setInterval(updateClock, 1000);
+updateClock();
 
 // Poll status + last scan every 1 second
 setInterval(() => {
   fetch("/api/status")
     .then(r => r.json())
     .then(d => {
+      serverPhTime = d.time; // 12-hour PH time string from server
+      updateClock();
       document.getElementById("status").textContent =
         "Session: " + d.session + " | PH Time: " + d.time + " | Mode: " + d.mode;
       if (d.mode !== currentMode) {
@@ -954,7 +990,7 @@ def api_status():
     curr_sess, _ = get_current_session_info(now_dt)
     return jsonify({
         "session": curr_sess,
-        "time": now_dt.strftime("%H:%M:%S"),
+        "time": now_dt.strftime("%I:%M:%S %p"),  # 12-hour PH time, e.g. 04:00:00 PM
         "mode": scan_modes[scan_mode_index],
     })
 
@@ -1037,27 +1073,125 @@ def api_set_sessions():
     return jsonify({"status": "success", "message": "Sessions updated."})
 
 
+def _handle_recognized_face(student_id, now_dt):
+    """Process a recognized face: update state, log attendance, update overlay info."""
+    global last_scan_info, scan_done_banner, scan_done_banner_until
+
+    selected_mode = scan_modes[scan_mode_index]
+    today_date_local = now_dt.strftime("%Y-%m-%d")
+    session_val, is_late = get_current_session_info(now_dt)
+
+    # In AUTO mode, skip completely if the student has already checked in AND timed out today
+    if selected_mode == "AUTO" and student_id in timed_out_students:
+        return
+
+    # Determine whether this scan is Time In or Time Out
+    if selected_mode == "IN":
+        do_time_in = True
+    elif selected_mode == "OUT":
+        do_time_in = False
+    else:
+        do_time_in = student_id not in checked_in_students
+
+    action_tag = "IN" if do_time_in else "OUT"
+    scan_key = f"{today_date_local}:{student_id}:{session_val}:{action_tag}"
+
+    # Prevent scanning over and over once this scan action is already done for this session
+    if scan_key in completed_scan_keys:
+        return
+
+    current_time = time.time()
+
+    if student_id in last_scan_time and (current_time - last_scan_time[student_id] <= COOLDOWN_SECONDS):
+        return
+
+    last_scan_time[student_id] = current_time
+    scan_time_str = now_dt.strftime("%I:%M:%S %p")  # 12-hour PH time
+
+    if do_time_in:
+        # CHECK-IN / TIME IN
+        checked_in_students.add(student_id)
+        timed_out_students.discard(student_id)
+        status = "LATE" if is_late else "PRESENT"
+        print(f"[MATCH FOUND - TIME IN ({session_val})] Student ID: {student_id} ({status}) at {scan_time_str}. Sending to website API...")
+    else:
+        # TIME-OUT (Leaving)
+        timed_out_students.add(student_id)
+        checked_in_students.add(student_id)
+        status = "TIME_OUT"
+        print(f"[MATCH FOUND - TIME OUT ({session_val})] Student ID: {student_id} at {scan_time_str}. Sending to website API...")
+
+    completed_scan_keys.add(scan_key)
+    save_scanned_cache()
+
+    scan_done_banner = f"SCAN DONE: Student {student_id} ({status} - {session_val})"
+    scan_done_banner_until = time.time() + 4.0
+
+    # Update the on-screen student panel info (picture + times)
+    prev = dict(last_scan_info)
+    if prev.get("student_id") == student_id and prev.get("session") == session_val:
+        time_in_val = prev.get("time_in") or (scan_time_str if do_time_in else "")
+        time_out_val = scan_time_str if not do_time_in else prev.get("time_out") or ""
+    else:
+        time_in_val = scan_time_str if do_time_in else ""
+        time_out_val = scan_time_str if not do_time_in else ""
+
+    last_scan_info = {
+        "student_id": student_id,
+        "name": _get_student_display_name(student_id),
+        "status": status,
+        "session": session_val,
+        "time_in": time_in_val,
+        "time_out": time_out_val,
+        "timestamp": time.time(),
+    }
+
+    # Send attendance log request to API safely (in background thread to keep scanning smooth)
+    def _send_log():
+        try:
+            payload = {
+                "action": "log_attendance",
+                "student_id": student_id,
+                "status": status,
+                "session": session_val,
+                "sname": student_names.get(student_id, ""),
+            }
+            resp = make_api_request(API_URL, payload)
+            print(f"[DEBUG] Attendance HTTP: {resp.status_code}")
+            try:
+                res = resp.json()
+                print(f"[API RESPONSE]: {res.get('message')}")
+            except ValueError:
+                print("[API ERROR]: Server returned non-JSON (Bypass failed or blocked).")
+        except Exception as api_err:
+            print(f"[API ERROR]: {api_err}")
+
+    threading.Thread(target=_send_log, daemon=True).start()
+
+
 def process_frame(frame):
     """Run face recognition on a frame and return (banner_text, updated_frame)."""
     global frame_count, last_auto_sync_time, scan_done_banner, scan_done_banner_until
-    global last_scan_info
 
     if (time.time() - last_auto_sync_time) >= AUTO_SYNC_INTERVAL_SECONDS:
         last_auto_sync_time = time.time()
-        sync_attendance_from_api(quiet=True)
+        # Run API sync in background so it never blocks the video stream
+        threading.Thread(target=sync_attendance_from_api, args=(True,), daemon=True).start()
 
     frame_count += 1
     banner_active = scan_done_banner if time.time() < scan_done_banner_until else ""
 
-    if frame_count % 2 == 0:
-        small_frame = cv2.resize(frame, (0, 0), fx=0.25, fy=0.25)
-        rgb_small_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+    # Run recognition on EVERY frame (but smaller) for faster response
+    small_frame = cv2.resize(frame, (0, 0), fx=0.2, fy=0.2)
+    rgb_small_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
 
-        face_locations = face_recognition.face_locations(rgb_small_frame)
-        face_encodings = face_recognition.face_encodings(
-            rgb_small_frame, face_locations
-        )
+    face_locations = face_recognition.face_locations(rgb_small_frame, model="hog")
+    face_encodings = face_recognition.face_encodings(
+        rgb_small_frame, face_locations
+    )
 
+    if face_encodings:
+        now_dt = ph_now()
         for face_encoding in face_encodings:
             matches = face_recognition.compare_faces(
                 known_face_encodings, face_encoding, tolerance=0.5
@@ -1070,104 +1204,7 @@ def process_frame(frame):
                 best_match_index = np.argmin(face_distances)
                 if matches[best_match_index]:
                     student_id = known_student_ids[best_match_index]
-                    selected_mode = scan_modes[scan_mode_index]
-
-                    # Determine 1 of 4 Sessions & Late status locally (PH Time)
-                    now_dt = ph_now()
-                    today_date = now_dt.strftime("%Y-%m-%d")
-                    session_val, is_late = get_current_session_info(now_dt)
-
-                    # In AUTO mode, skip completely if the student has already checked in AND timed out today
-                    if selected_mode == "AUTO" and student_id in timed_out_students:
-                        continue
-
-                    # Determine whether this scan is Time In or Time Out
-                    if selected_mode == "IN":
-                        do_time_in = True
-                    elif selected_mode == "OUT":
-                        do_time_in = False
-                    else:
-                        do_time_in = student_id not in checked_in_students
-
-                    action_tag = "IN" if do_time_in else "OUT"
-                    scan_key = f"{today_date}:{student_id}:{session_val}:{action_tag}"
-
-                    # Prevent scanning over and over once this scan action is already done for this session
-                    if scan_key in completed_scan_keys:
-                        continue
-
-                    current_time = time.time()
-
-                    if student_id not in last_scan_time or (
-                        current_time - last_scan_time[student_id] > COOLDOWN_SECONDS
-                    ):
-                        last_scan_time[student_id] = current_time
-
-                        scan_time_str = now_dt.strftime("%H:%M:%S")
-
-                        if do_time_in:
-                            # CHECK-IN / TIME IN
-                            checked_in_students.add(student_id)
-                            timed_out_students.discard(student_id)
-                            status = "LATE" if is_late else "PRESENT"
-                            print(f"[MATCH FOUND - TIME IN ({session_val})] Student ID: {student_id} ({status}). Sending to website API...")
-                        else:
-                            # TIME-OUT (Leaving)
-                            timed_out_students.add(student_id)
-                            checked_in_students.add(student_id)
-                            status = "TIME_OUT"
-                            print(f"[MATCH FOUND - TIME OUT ({session_val})] Student ID: {student_id}. Sending to website API...")
-
-                        completed_scan_keys.add(scan_key)
-
-                        # Save updated state to local cache
-                        save_scanned_cache()
-
-                        scan_done_banner = f"SCAN DONE: Student {student_id} ({status} - {session_val})"
-                        scan_done_banner_until = time.time() + 4.0
-                        banner_active = scan_done_banner
-
-                        # Update the on-screen student panel info (picture + times)
-                        prev = dict(last_scan_info)
-                        if prev.get("student_id") == student_id and prev.get("session") == session_val:
-                            time_in_val = prev.get("time_in") or (scan_time_str if do_time_in else "")
-                            time_out_val = scan_time_str if not do_time_in else prev.get("time_out") or ""
-                        else:
-                            time_in_val = scan_time_str if do_time_in else ""
-                            time_out_val = scan_time_str if not do_time_in else ""
-
-                        last_scan_info = {
-                            "student_id": student_id,
-                            "name": _get_student_display_name(student_id),
-                            "status": status,
-                            "session": session_val,
-                            "time_in": time_in_val,
-                            "time_out": time_out_val,
-                            "timestamp": time.time(),
-                        }
-
-                        # Send attendance log request to API safely
-                        try:
-                            payload = {
-                                "action": "log_attendance",
-                                "student_id": student_id,
-                                "status": status,
-                                "session": session_val,
-                                "sname": student_names.get(student_id, ""),
-                            }
-
-                            resp = make_api_request(API_URL, payload)
-
-                            print(f"[DEBUG] Attendance HTTP: {resp.status_code}")
-                            try:
-                                res = resp.json()
-                                print(f"[API RESPONSE]: {res.get('message')}")
-                            except ValueError:
-                                print(
-                                    "[API ERROR]: Server returned non-JSON (Bypass failed or blocked)."
-                                )
-                        except Exception as api_err:
-                            print(f"[API ERROR]: {api_err}")
+                    _handle_recognized_face(student_id, now_dt)
 
     return banner_active, frame
 
@@ -1204,7 +1241,7 @@ def generate_frames():
         display_frame = processed_frame.copy()
         draw_controls_overlay(display_frame, banner_text=banner_active)
 
-        ok, jpeg = cv2.imencode(".jpg", display_frame)
+        ok, jpeg = cv2.imencode(".jpg", display_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         if not ok:
             continue
 
