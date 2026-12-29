@@ -92,6 +92,9 @@ today_date = datetime.now().strftime("%Y-%m-%d")
 # Cache of student names (populated when students are fetched)
 student_names = {}
 
+# Cache of student face image file paths (for the on-screen picture)
+student_images = {}
+
 # Helper function to save tracking state to local cache
 def save_scanned_cache():
     try:
@@ -240,6 +243,10 @@ try:
                 with open(file_path, "wb") as f:
                     f.write(raw_binary)
 
+                # Remember this image path for on-screen display
+                if safe_sid:
+                    student_images[safe_sid] = file_path
+
         # Clean up local face files for deleted students so stale profiles don't linger
         for filename in os.listdir(KNOWN_FACES_DIR):
             if filename.lower().endswith((".jpg", ".png", ".jpeg", ".webp", ".gif")):
@@ -274,6 +281,10 @@ for filename in os.listdir(KNOWN_FACES_DIR):
                 known_student_ids.append(student_id)
         except Exception as e:
             print(f"[WARN] Could not load {filename}: {e}")
+
+        # Make sure we have the image path for display even if not in student_images
+        if student_id and student_id not in student_images:
+            student_images[student_id] = image_path
 
 print(f"[INFO] Loaded {len(known_student_ids)} student face profiles.")
 
@@ -533,6 +544,31 @@ scan_done_banner_until = 0.0
 consecutive_read_failures = 0
 MAX_READ_FAILURES = 15
 
+# --- LAST SCAN INFO FOR ON-SCREEN STUDENT PANEL ---
+# Holds the most recent scan details so the web UI can show picture + times.
+last_scan_info = {
+    "student_id": "",
+    "name": "",
+    "status": "",
+    "session": "",
+    "time_in": "",
+    "time_out": "",
+    "timestamp": 0.0,
+}
+
+def _get_student_display_name(student_id):
+    """Best-effort display name: cached first_name + student_id."""
+    first = student_names.get(student_id, "").strip()
+    if first:
+        return f"{first} ({student_id})"
+    return f"Student {student_id}"
+
+def _student_image_url(student_id):
+    """Return a URL that serves the student's face image, or empty string."""
+    if student_id and student_id in student_images:
+        return f"/student_image/{student_id}"
+    return ""
+
 INDEX_HTML = """
 <!DOCTYPE html>
 <html lang="en">
@@ -541,13 +577,47 @@ INDEX_HTML = """
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Raspberry Pi Attendance Scanner</title>
 <style>
-  body { margin: 0; background: #111; color: #fff; font-family: Arial, sans-serif; }
-  .wrap { display: flex; flex-direction: column; align-items: center; padding: 12px; }
-  .video-box { position: relative; width: 100%; max-width: 960px; }
-  .video-box img { width: 100%; display: block; border: 2px solid #333; border-radius: 6px; }
-  .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; justify-content: center; }
+  html, body { height: 100%; margin: 0; background: #111; color: #fff; font-family: Arial, sans-serif; overflow: hidden; }
+  .wrap {
+    display: flex; flex-direction: column; align-items: stretch;
+    width: 100vw; height: 100vh; box-sizing: border-box; padding: 8px; gap: 8px;
+  }
+  .video-box {
+    position: relative; flex: 1 1 auto; min-height: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: #000; border: 2px solid #333; border-radius: 6px; overflow: hidden;
+  }
+  .video-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
+
+  /* --- STUDENT INFO PANEL (shown after a scan) --- */
+  #studentPanel {
+    position: absolute; top: 12px; left: 12px;
+    display: none; align-items: center; gap: 14px;
+    background: rgba(0,0,0,0.82); border: 2px solid #2ecc71;
+    border-radius: 10px; padding: 12px 16px; max-width: 55%;
+    box-shadow: 0 0 20px rgba(46,204,113,0.45);
+  }
+  #studentPanel img {
+    width: 120px; height: 120px; object-fit: cover;
+    border-radius: 8px; border: 2px solid #2ecc71; background: #222;
+  }
+  #studentPanel .info { display: flex; flex-direction: column; gap: 4px; }
+  #studentPanel .name { font-size: 20px; font-weight: bold; color: #fff; }
+  #studentPanel .line { font-size: 14px; color: #ddd; }
+  #studentPanel .badge {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: bold; margin-right: 6px;
+  }
+  .badge.PRESENT { background: #1f8b4c; }
+  .badge.LATE { background: #d98a00; }
+  .badge.TIME_OUT { background: #b02a2a; }
+
+  .controls {
+    flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 10px;
+    justify-content: center; align-items: center;
+  }
   button {
-    padding: 12px 18px; font-size: 15px; font-weight: bold; border: none;
+    padding: 10px 16px; font-size: 14px; font-weight: bold; border: none;
     border-radius: 6px; cursor: pointer; color: #fff;
   }
   #modeBtn { background: #008cff; }
@@ -555,7 +625,11 @@ INDEX_HTML = """
   #modeBtn.OUT { background: #c80000; }
   #editBtn { background: #a05014; }
   #syncBtn { background: #5a5a5a; }
-  .status { margin-top: 10px; font-size: 14px; color: #aaa; text-align: center; }
+  #fsBtn { background: #333; }
+
+  .status {
+    flex: 0 0 auto; font-size: 13px; color: #aaa; text-align: center;
+  }
   #toast {
     position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
     background: #237023; padding: 12px 24px; border-radius: 6px;
@@ -567,11 +641,24 @@ INDEX_HTML = """
 <div class="wrap">
   <div class="video-box">
     <img id="stream" src="/video_feed" alt="Camera stream">
+    <div id="studentPanel">
+      <img id="spImg" src="" alt="Student picture">
+      <div class="info">
+        <div class="name" id="spName">—</div>
+        <div class="line">
+          <span class="badge PRESENT" id="spBadge">PRESENT</span>
+          <span id="spSession"></span>
+        </div>
+        <div class="line">Time In: <strong id="spIn">—</strong></div>
+        <div class="line">Time Out: <strong id="spOut">—</strong></div>
+      </div>
+    </div>
   </div>
   <div class="controls">
     <button id="modeBtn" onclick="toggleMode()">MODE: AUTO IN/OUT</button>
     <button id="editBtn" onclick="openEdit()">EDIT 4 SESSIONS</button>
     <button id="syncBtn" onclick="syncDB()">SYNC DB</button>
+    <button id="fsBtn" onclick="goFullscreen()">FULLSCREEN</button>
   </div>
   <div class="status" id="status">Loading status...</div>
 </div>
@@ -579,12 +666,22 @@ INDEX_HTML = """
 
 <script>
 let currentMode = "AUTO";
+let panelHideTimer = null;
 
 function showToast(msg) {
   const t = document.getElementById("toast");
   t.textContent = msg;
   t.style.display = "block";
   setTimeout(() => { t.style.display = "none"; }, 3000);
+}
+
+function goFullscreen() {
+  const el = document.documentElement;
+  if (!document.fullscreenElement) {
+    (el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen).call(el);
+  } else {
+    (document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen).call(document);
+  }
 }
 
 function toggleMode() {
@@ -663,7 +760,42 @@ function saveSessions() {
     });
 }
 
-// Poll status every 2 seconds
+// --- STUDENT INFO PANEL ---
+function showStudentPanel(info) {
+  const panel = document.getElementById("studentPanel");
+  const img = document.getElementById("spImg");
+  const nameEl = document.getElementById("spName");
+  const badge = document.getElementById("spBadge");
+  const sessEl = document.getElementById("spSession");
+  const inEl = document.getElementById("spIn");
+  const outEl = document.getElementById("spOut");
+
+  nameEl.textContent = info.name || ("Student " + info.student_id);
+  sessEl.textContent = info.session ? ("Session: " + info.session) : "";
+
+  badge.textContent = info.status || "";
+  badge.className = "badge " + (info.status || "PRESENT");
+
+  inEl.textContent = info.time_in || "—";
+  outEl.textContent = info.time_out || "—";
+
+  if (info.image_url) {
+    img.src = info.image_url + "?t=" + Date.now();
+    img.style.display = "block";
+  } else {
+    img.style.display = "none";
+  }
+
+  panel.style.display = "flex";
+
+  if (panelHideTimer) clearTimeout(panelHideTimer);
+  panelHideTimer = setTimeout(() => {
+    panel.style.display = "none";
+  }, 8000);
+}
+
+// Poll status + last scan every 1 second
+let lastSeenTimestamp = 0;
 setInterval(() => {
   fetch("/api/status")
     .then(r => r.json())
@@ -678,7 +810,23 @@ setInterval(() => {
           : (d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT");
       }
     });
-}, 2000);
+
+  fetch("/api/last_scan")
+    .then(r => r.json())
+    .then(d => {
+      if (d && d.timestamp && d.timestamp !== lastSeenTimestamp) {
+        lastSeenTimestamp = d.timestamp;
+        showStudentPanel(d);
+      }
+    })
+    .catch(() => {});
+}, 1000);
+
+// Try to enter fullscreen on first user interaction (browsers block auto-fullscreen)
+document.addEventListener("click", function once() {
+  goFullscreen();
+  document.removeEventListener("click", once);
+}, { once: true });
 </script>
 </body>
 </html>
@@ -699,6 +847,34 @@ def api_status():
         "time": now_dt.strftime("%H:%M:%S"),
         "mode": scan_modes[scan_mode_index],
     })
+
+
+@app.route("/api/last_scan")
+def api_last_scan():
+    """Return the most recent scan info for the on-screen student panel."""
+    info = dict(last_scan_info)
+    if info.get("student_id"):
+        info["image_url"] = _student_image_url(info["student_id"])
+    return jsonify(info)
+
+
+@app.route("/student_image/<student_id>")
+def student_image(student_id):
+    """Serve a student's face image file for the on-screen panel."""
+    path = student_images.get(student_id)
+    if not path or not os.path.exists(path):
+        return ("", 404)
+    ext = os.path.splitext(path)[1].lower()
+    mime = "image/jpeg"
+    if ext == ".png":
+        mime = "image/png"
+    elif ext == ".gif":
+        mime = "image/gif"
+    elif ext == ".webp":
+        mime = "image/webp"
+    with open(path, "rb") as f:
+        data = f.read()
+    return Response(data, mimetype=mime)
 
 
 @app.route("/api/toggle_mode", methods=["POST"])
@@ -754,6 +930,7 @@ def api_set_sessions():
 def process_frame(frame):
     """Run face recognition on a frame and return (banner_text, updated_frame)."""
     global frame_count, last_auto_sync_time, scan_done_banner, scan_done_banner_until
+    global last_scan_info
 
     if (time.time() - last_auto_sync_time) >= AUTO_SYNC_INTERVAL_SECONDS:
         last_auto_sync_time = time.time()
@@ -816,6 +993,8 @@ def process_frame(frame):
                     ):
                         last_scan_time[student_id] = current_time
 
+                        scan_time_str = now_dt.strftime("%H:%M:%S")
+
                         if do_time_in:
                             # CHECK-IN / TIME IN
                             checked_in_students.add(student_id)
@@ -837,6 +1016,25 @@ def process_frame(frame):
                         scan_done_banner = f"SCAN DONE: Student {student_id} ({status} - {session_val})"
                         scan_done_banner_until = time.time() + 4.0
                         banner_active = scan_done_banner
+
+                        # Update the on-screen student panel info (picture + times)
+                        prev = dict(last_scan_info)
+                        if prev.get("student_id") == student_id and prev.get("session") == session_val:
+                            time_in_val = prev.get("time_in") or (scan_time_str if do_time_in else "")
+                            time_out_val = scan_time_str if not do_time_in else prev.get("time_out") or ""
+                        else:
+                            time_in_val = scan_time_str if do_time_in else ""
+                            time_out_val = scan_time_str if not do_time_in else ""
+
+                        last_scan_info = {
+                            "student_id": student_id,
+                            "name": _get_student_display_name(student_id),
+                            "status": status,
+                            "session": session_val,
+                            "time_in": time_in_val,
+                            "time_out": time_out_val,
+                            "timestamp": time.time(),
+                        }
 
                         # Send attendance log request to API safely
                         try:
