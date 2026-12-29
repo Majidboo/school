@@ -1258,13 +1258,8 @@ def video_feed():
 
 
 if __name__ == "__main__":
-    # Open the camera once at startup (same as original script)
     video_capture = open_camera()
-
-    # Display startup info in console (same as original)
     print("[INFO] Flask scanner starting on http://0.0.0.0:5000")
     print("[INFO] Keyboard shortcuts (in the web UI): use the buttons on screen.")
     print("[INFO] Press Ctrl+C to stop the server.")
-
-    # Run Flask server
     app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
