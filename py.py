@@ -8,6 +8,8 @@ import face_recognition
 import numpy as np
 import requests
 
+from flask import Flask, Response, request, jsonify, render_template_string
+
 # Optional GUI editor import with safe fallback
 try:
     import tkinter as tk
@@ -125,13 +127,13 @@ def sync_attendance_from_api(quiet=False):
             new_checked_in = set()
             new_timed_out = set()
             new_completed_keys = set()
-            
+
             for record in att_result.get("attendance", []):
                 s_id = str(record.get("student_id", "")).strip()
                 status_val = str(record.get("status", "")).upper()
                 sess_val = str(record.get("session", "")).upper().strip()
                 time_out_val = record.get("time_out")
-                
+
                 if s_id:
                     # If there is a time_out value, they have timed out
                     if time_out_val and str(time_out_val).strip().lower() not in ("", "n/a", "null"):
@@ -144,7 +146,7 @@ def sync_attendance_from_api(quiet=False):
                         new_checked_in.add(s_id)
                         if sess_val:
                             new_completed_keys.add(f"{today_date}:{s_id}:{sess_val}:IN")
-                            
+
             checked_in_students = new_checked_in
             timed_out_students = new_timed_out
             completed_scan_keys = new_completed_keys
@@ -516,16 +518,11 @@ def open_camera():
                 cap.release()
     return None
 
-# --- CAMERA & SCANNER LOOP ---
-video_capture = open_camera()
-cv2.namedWindow("Raspberry Pi Attendance Scanner", cv2.WINDOW_NORMAL)
-cv2.setWindowProperty(
-    "Raspberry Pi Attendance Scanner",
-    cv2.WND_PROP_FULLSCREEN,
-    cv2.WINDOW_FULLSCREEN,
-)
-cv2.setMouseCallback("Raspberry Pi Attendance Scanner", on_mouse_click)
+# --- FLASK APP ---
+app = Flask(__name__)
 
+# Shared state for the camera/scanner loop
+video_capture = None
 last_scan_time = {}
 COOLDOWN_SECONDS = 30
 frame_count = 0
@@ -536,48 +533,234 @@ scan_done_banner_until = 0.0
 consecutive_read_failures = 0
 MAX_READ_FAILURES = 15
 
-while True:
-    if video_capture is None or not video_capture.isOpened():
-        video_capture = open_camera()
+INDEX_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Raspberry Pi Attendance Scanner</title>
+<style>
+  body { margin: 0; background: #111; color: #fff; font-family: Arial, sans-serif; }
+  .wrap { display: flex; flex-direction: column; align-items: center; padding: 12px; }
+  .video-box { position: relative; width: 100%; max-width: 960px; }
+  .video-box img { width: 100%; display: block; border: 2px solid #333; border-radius: 6px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; justify-content: center; }
+  button {
+    padding: 12px 18px; font-size: 15px; font-weight: bold; border: none;
+    border-radius: 6px; cursor: pointer; color: #fff;
+  }
+  #modeBtn { background: #008cff; }
+  #modeBtn.IN { background: #00a000; }
+  #modeBtn.OUT { background: #c80000; }
+  #editBtn { background: #a05014; }
+  #syncBtn { background: #5a5a5a; }
+  .status { margin-top: 10px; font-size: 14px; color: #aaa; text-align: center; }
+  #toast {
+    position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+    background: #237023; padding: 12px 24px; border-radius: 6px;
+    font-weight: bold; display: none; z-index: 99;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="video-box">
+    <img id="stream" src="/video_feed" alt="Camera stream">
+  </div>
+  <div class="controls">
+    <button id="modeBtn" onclick="toggleMode()">MODE: AUTO IN/OUT</button>
+    <button id="editBtn" onclick="openEdit()">EDIT 4 SESSIONS</button>
+    <button id="syncBtn" onclick="syncDB()">SYNC DB</button>
+  </div>
+  <div class="status" id="status">Loading status...</div>
+</div>
+<div id="toast"></div>
 
-    ret, frame = (False, None)
-    if video_capture is not None:
-        ret, frame = video_capture.read()
+<script>
+let currentMode = "AUTO";
 
-    if not ret or frame is None or frame.size == 0:
-        consecutive_read_failures += 1
-        print(f"[ERROR] Cannot read from camera. (Attempt {consecutive_read_failures}/{MAX_READ_FAILURES})")
-        if consecutive_read_failures >= MAX_READ_FAILURES:
-            if video_capture is not None:
-                video_capture.release()
-            video_capture = open_camera()
-            consecutive_read_failures = 0
-            if video_capture is None:
-                print("[ERROR] Camera device unavailable. Check connection, permissions, or camera index.")
-                break
-        time.sleep(0.1)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-        continue
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  setTimeout(() => { t.style.display = "none"; }, 3000);
+}
 
-    consecutive_read_failures = 0
+function toggleMode() {
+  fetch("/api/toggle_mode", { method: "POST" })
+    .then(r => r.json())
+    .then(d => {
+      currentMode = d.mode;
+      const btn = document.getElementById("modeBtn");
+      btn.className = d.mode;
+      btn.textContent = d.mode === "AUTO" ? "MODE: AUTO IN/OUT"
+        : (d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT");
+    });
+}
 
-    # Handle button actions safely in main loop
-    if pending_edit_sessions:
-        pending_edit_sessions = False
-        open_edit_sessions_dialog()
+function syncDB() {
+  fetch("/api/sync_db", { method: "POST" })
+    .then(r => r.json())
+    .then(d => showToast("Sync: " + d.message));
+}
 
-    if pending_sync_db:
-        pending_sync_db = False
-        sync_attendance_from_api(quiet=False)
-        last_scan_time.clear()
+function openEdit() {
+  fetch("/api/sessions")
+    .then(r => r.json())
+    .then(d => {
+      const s = d.sessions;
+      let html = "<h3>Edit 4 Sessions Time</h3>";
+      html += "<table border='1' cellpadding='6' style='border-collapse:collapse;color:#fff;'>";
+      html += "<tr><th>Session</th><th>Start</th><th>End</th><th>Late After</th></tr>";
+      s.forEach((sess, i) => {
+        html += `<tr>
+          <td>${sess.label || sess.name}</td>
+          <td><input id="st_${i}" value="${sess.start}" size="10"></td>
+          <td><input id="en_${i}" value="${sess.end}" size="10"></td>
+          <td><input id="lt_${i}" value="${sess.late_after}" size="10"></td>
+        </tr>`;
+      });
+      html += "</table>";
+      html += "<p style='font-size:12px;color:#aaa;'>Use HH:MM:SS format.</p>";
+      html += "<button onclick='saveSessions()'>Save</button> <button onclick='closeEdit()'>Cancel</button>";
 
-    # Periodically refresh attendance state from API so deleted records take effect even without restart
+      const div = document.createElement("div");
+      div.id = "editModal";
+      div.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,0.8);display:flex;align-items:center;justify-content:center;z-index:100;";
+      div.innerHTML = "<div style='background:#222;padding:20px;border-radius:8px;'>" + html + "</div>";
+      document.body.appendChild(div);
+    });
+}
+
+function closeEdit() {
+  const m = document.getElementById("editModal");
+  if (m) m.remove();
+}
+
+function saveSessions() {
+  const data = [];
+  for (let i = 0; i < 4; i++) {
+    data.push({
+      start: document.getElementById("st_" + i).value.trim(),
+      end: document.getElementById("en_" + i).value.trim(),
+      late_after: document.getElementById("lt_" + i).value.trim()
+    });
+  }
+  fetch("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessions: data })
+  })
+    .then(r => r.json())
+    .then(d => {
+      if (d.status === "success") {
+        showToast("4-session schedule updated!");
+        closeEdit();
+      } else {
+        alert("Error: " + d.message);
+      }
+    });
+}
+
+// Poll status every 2 seconds
+setInterval(() => {
+  fetch("/api/status")
+    .then(r => r.json())
+    .then(d => {
+      document.getElementById("status").textContent =
+        "Session: " + d.session + " | Time: " + d.time + " | Mode: " + d.mode;
+      if (d.mode !== currentMode) {
+        currentMode = d.mode;
+        const btn = document.getElementById("modeBtn");
+        btn.className = d.mode;
+        btn.textContent = d.mode === "AUTO" ? "MODE: AUTO IN/OUT"
+          : (d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT");
+      }
+    });
+}, 2000);
+</script>
+</body>
+</html>
+"""
+
+
+@app.route("/")
+def index():
+    return render_template_string(INDEX_HTML)
+
+
+@app.route("/api/status")
+def api_status():
+    now_dt = datetime.now()
+    curr_sess, _ = get_current_session_info(now_dt)
+    return jsonify({
+        "session": curr_sess,
+        "time": now_dt.strftime("%H:%M:%S"),
+        "mode": scan_modes[scan_mode_index],
+    })
+
+
+@app.route("/api/toggle_mode", methods=["POST"])
+def api_toggle_mode():
+    global scan_mode_index
+    scan_mode_index = (scan_mode_index + 1) % len(scan_modes)
+    print(f"[UI] Scan mode switched to: {scan_modes[scan_mode_index]}")
+    return jsonify({"mode": scan_modes[scan_mode_index]})
+
+
+@app.route("/api/sync_db", methods=["POST"])
+def api_sync_db():
+    sync_attendance_from_api(quiet=False)
+    last_scan_time.clear()
+    return jsonify({"status": "success", "message": "Attendance synced from API."})
+
+
+@app.route("/api/sessions", methods=["GET"])
+def api_get_sessions():
+    return jsonify({"status": "success", "sessions": session_schedules})
+
+
+@app.route("/api/sessions", methods=["POST"])
+def api_set_sessions():
+    global session_schedules
+    data = request.get_json(silent=True) or {}
+    new_sessions = data.get("sessions", [])
+    if len(new_sessions) != 4:
+        return jsonify({"status": "error", "message": "Exactly 4 sessions required."}), 400
+
+    updated = []
+    for i, new_s in enumerate(new_sessions):
+        try:
+            st_val = new_s["start"].strip()
+            en_val = new_s["end"].strip()
+            lt_val = new_s["late_after"].strip()
+            for val in (st_val, en_val, lt_val):
+                datetime.strptime(val, "%H:%M:%S")
+        except Exception:
+            return jsonify({"status": "error", "message": "Invalid HH:MM:SS format."}), 400
+
+        base = dict(session_schedules[i])
+        base["start"] = st_val
+        base["end"] = en_val
+        base["late_after"] = lt_val
+        updated.append(base)
+
+    session_schedules = updated
+    save_session_schedules(session_schedules)
+    return jsonify({"status": "success", "message": "Sessions updated."})
+
+
+def process_frame(frame):
+    """Run face recognition on a frame and return (banner_text, updated_frame)."""
+    global frame_count, last_auto_sync_time, scan_done_banner, scan_done_banner_until
+
     if (time.time() - last_auto_sync_time) >= AUTO_SYNC_INTERVAL_SECONDS:
         last_auto_sync_time = time.time()
         sync_attendance_from_api(quiet=True)
 
     frame_count += 1
+    banner_active = scan_done_banner if time.time() < scan_done_banner_until else ""
 
     if frame_count % 2 == 0:
         small_frame = cv2.resize(frame, (0, 0), fx=0.25, fy=0.25)
@@ -653,6 +836,7 @@ while True:
 
                         scan_done_banner = f"SCAN DONE: Student {student_id} ({status} - {session_val})"
                         scan_done_banner_until = time.time() + 4.0
+                        banner_active = scan_done_banner
 
                         # Send attendance log request to API safely
                         try:
@@ -677,22 +861,65 @@ while True:
                         except Exception as api_err:
                             print(f"[API ERROR]: {api_err}")
 
-    display_frame = frame.copy()
-    active_banner = scan_done_banner if time.time() < scan_done_banner_until else ""
-    draw_controls_overlay(display_frame, banner_text=active_banner)
-    cv2.imshow("Raspberry Pi Attendance Scanner", display_frame)
+    return banner_active, frame
 
-    key = cv2.waitKey(1) & 0xFF
-    if key == ord("q"):
-        break
-    elif key == ord("e"):
-        open_edit_sessions_dialog()
-    elif key == ord("m"):
-        scan_mode_index = (scan_mode_index + 1) % len(scan_modes)
-    elif key == ord("r"):
-        sync_attendance_from_api(quiet=False)
-        last_scan_time.clear()
 
-if video_capture is not None:
-    video_capture.release()
-cv2.destroyAllWindows()
+def generate_frames():
+    """Generator that yields JPEG frames for the MJPEG stream."""
+    global video_capture, consecutive_read_failures
+
+    while True:
+        if video_capture is None or not video_capture.isOpened():
+            video_capture = open_camera()
+
+        ret, frame = (False, None)
+        if video_capture is not None:
+            ret, frame = video_capture.read()
+
+        if not ret or frame is None or frame.size == 0:
+            consecutive_read_failures += 1
+            print(f"[ERROR] Cannot read from camera. (Attempt {consecutive_read_failures}/{MAX_READ_FAILURES})")
+            if consecutive_read_failures >= MAX_READ_FAILURES:
+                if video_capture is not None:
+                    video_capture.release()
+                video_capture = open_camera()
+                consecutive_read_failures = 0
+                if video_capture is None:
+                    print("[ERROR] Camera device unavailable. Check connection, permissions, or camera index.")
+                    break
+            time.sleep(0.1)
+            continue
+
+        consecutive_read_failures = 0
+
+        banner_active, processed_frame = process_frame(frame)
+        display_frame = processed_frame.copy()
+        draw_controls_overlay(display_frame, banner_text=banner_active)
+
+        ok, jpeg = cv2.imencode(".jpg", display_frame)
+        if not ok:
+            continue
+
+        yield (b"--frame\r\n"
+               b"Content-Type: image/jpeg\r\n\r\n" + jpeg.tobytes() + b"\r\n")
+
+
+@app.route("/video_feed")
+def video_feed():
+    return Response(
+        generate_frames(),
+        mimetype="multipart/x-mixed-replace; boundary=frame"
+    )
+
+
+if __name__ == "__main__":
+    # Open the camera once at startup (same as original script)
+    video_capture = open_camera()
+
+    # Display startup info in console (same as original)
+    print("[INFO] Flask scanner starting on http://0.0.0.0:5000")
+    print("[INFO] Keyboard shortcuts (in the web UI): use the buttons on screen.")
+    print("[INFO] Press Ctrl+C to stop the server.")
+
+    # Run Flask server
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
