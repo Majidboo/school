@@ -2,7 +2,7 @@ import os
 import time
 import base64
 import json
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import cv2
 import face_recognition
 import numpy as np
@@ -25,6 +25,19 @@ try:
 except ImportError:
     print("[WARNING] 'infinityfree' library not installed. Falling back to standard requests (will likely fail due to firewall).")
     BYPASS_AVAILABLE = False
+
+# --- PHILIPPINE TIME (Asia/Manila, UTC+8) ---
+PH_TZ = timezone(timedelta(hours=8))
+
+def ph_now():
+    """Return current datetime in Philippine Time (UTC+8)."""
+    return datetime.now(PH_TZ)
+
+def ph_strftime(dt, fmt="%H:%M:%S"):
+    """Format a datetime in Philippine Time."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=PH_TZ)
+    return dt.astimezone(PH_TZ).strftime(fmt)
 
 # --- API CONFIGURATION ---
 API_URL = "https://phronesis-pre-schooler.kesug.com/api.php"
@@ -87,7 +100,7 @@ checked_in_students = set()
 timed_out_students = set()
 completed_scan_keys = set()
 CACHE_FILE = "scanned_cache.json"
-today_date = datetime.now().strftime("%Y-%m-%d")
+today_date = ph_now().strftime("%Y-%m-%d")
 
 # Cache of student names (populated when students are fetched)
 student_names = {}
@@ -111,7 +124,7 @@ def save_scanned_cache():
 # Helper function to sync attendance from database and reflect deleted records
 def sync_attendance_from_api(quiet=False):
     global checked_in_students, timed_out_students, completed_scan_keys, today_date
-    current_day = datetime.now().strftime("%Y-%m-%d")
+    current_day = ph_now().strftime("%Y-%m-%d")
     if current_day != today_date:
         today_date = current_day
         checked_in_students = set()
@@ -453,14 +466,14 @@ def on_mouse_click(event, x, y, flags, param):
 def draw_controls_overlay(frame, banner_text=""):
     h, w, _ = frame.shape
     current_mode = scan_modes[scan_mode_index]
-    now_dt = datetime.now()
+    now_dt = ph_now()
     curr_sess, _ = get_current_session_info(now_dt)
 
     # Top status bar
     cv2.rectangle(frame, (0, 0), (w, 36), (25, 25, 25), -1)
     cv2.putText(
         frame,
-        f"Session: {curr_sess} | Time: {now_dt.strftime('%H:%M:%S')} | Mode: {current_mode}",
+        f"Session: {curr_sess} | PH Time: {now_dt.strftime('%H:%M:%S')} | Mode: {current_mode}",
         (12, 24),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.6,
@@ -577,7 +590,7 @@ INDEX_HTML = """
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Raspberry Pi Attendance Scanner</title>
 <style>
-  html, body { height: 100%; margin: 0; background: #111; color: #fff; font-family: Arial, sans-serif; overflow: hidden; }
+  html, body { height: 100%; margin: 0; background: #0b0f14; color: #fff; font-family: 'Segoe UI', Arial, sans-serif; overflow: hidden; }
   .wrap {
     display: flex; flex-direction: column; align-items: stretch;
     width: 100vw; height: 100vh; box-sizing: border-box; padding: 8px; gap: 8px;
@@ -585,32 +598,91 @@ INDEX_HTML = """
   .video-box {
     position: relative; flex: 1 1 auto; min-height: 0;
     display: flex; align-items: center; justify-content: center;
-    background: #000; border: 2px solid #333; border-radius: 6px; overflow: hidden;
+    background: #000; border: 2px solid #22303c; border-radius: 10px; overflow: hidden;
   }
   .video-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
 
-  /* --- STUDENT INFO PANEL (shown after a scan) --- */
-  #studentPanel {
-    position: absolute; top: 12px; left: 12px;
-    display: none; align-items: center; gap: 14px;
-    background: rgba(0,0,0,0.82); border: 2px solid #2ecc71;
-    border-radius: 10px; padding: 12px 16px; max-width: 55%;
-    box-shadow: 0 0 20px rgba(46,204,113,0.45);
+  /* --- FULLSCREEN STUDENT RESULT OVERLAY --- */
+  #resultOverlay {
+    position: fixed; inset: 0; z-index: 200;
+    display: none; flex-direction: column; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 30%, #123a26 0%, #07130d 60%, #000 100%);
+    padding: 24px; box-sizing: border-box;
+    animation: fadeIn 0.35s ease-out;
   }
-  #studentPanel img {
-    width: 120px; height: 120px; object-fit: cover;
-    border-radius: 8px; border: 2px solid #2ecc71; background: #222;
+  @keyframes fadeIn { from { opacity: 0; transform: scale(0.97); } to { opacity: 1; transform: scale(1); } }
+
+  #resultOverlay .top-bar {
+    position: absolute; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 14px 24px; font-size: 15px; color: #9fe3b8;
+    background: linear-gradient(180deg, rgba(0,0,0,0.65), rgba(0,0,0,0));
+    letter-spacing: 0.5px;
   }
-  #studentPanel .info { display: flex; flex-direction: column; gap: 4px; }
-  #studentPanel .name { font-size: 20px; font-weight: bold; color: #fff; }
-  #studentPanel .line { font-size: 14px; color: #ddd; }
-  #studentPanel .badge {
-    display: inline-block; padding: 3px 10px; border-radius: 999px;
-    font-size: 12px; font-weight: bold; margin-right: 6px;
+  #resultOverlay .top-bar .brand { font-weight: 700; color: #fff; }
+
+  #resultOverlay .content {
+    display: flex; align-items: center; justify-content: center;
+    gap: 48px; flex-wrap: wrap; max-width: 1400px; width: 100%;
   }
-  .badge.PRESENT { background: #1f8b4c; }
-  .badge.LATE { background: #d98a00; }
-  .badge.TIME_OUT { background: #b02a2a; }
+  #resultOverlay .photo-wrap {
+    position: relative;
+    width: min(42vw, 460px); height: min(42vw, 460px);
+    border-radius: 24px; overflow: hidden;
+    border: 5px solid #2ecc71;
+    box-shadow: 0 0 60px rgba(46, 204, 113, 0.55), 0 0 0 10px rgba(46,204,113,0.12);
+    background: #111;
+    flex: 0 0 auto;
+  }
+  #resultOverlay .photo-wrap img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+  }
+  #resultOverlay .details { display: flex; flex-direction: column; gap: 18px; min-width: 320px; }
+  #resultOverlay .student-name {
+    font-size: clamp(32px, 4.6vw, 64px); font-weight: 800; line-height: 1.05;
+    color: #fff; letter-spacing: -0.5px;
+  }
+  #resultOverlay .student-id { font-size: 18px; color: #9fe3b8; font-weight: 600; }
+
+  #resultOverlay .badge-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  #resultOverlay .badge {
+    display: inline-block; padding: 8px 22px; border-radius: 999px;
+    font-size: 20px; font-weight: 800; letter-spacing: 1px;
+    box-shadow: 0 4px 18px rgba(0,0,0,0.35);
+  }
+  #resultOverlay .badge.PRESENT { background: #1f8b4c; color: #fff; }
+  #resultOverlay .badge.LATE { background: #d98a00; color: #1a1200; }
+  #resultOverlay .badge.TIME_OUT { background: #b02a2a; color: #fff; }
+  #resultOverlay .session-chip {
+    padding: 8px 18px; border-radius: 999px; font-size: 16px; font-weight: 700;
+    background: rgba(255,255,255,0.1); color: #cfe9da; border: 1px solid rgba(255,255,255,0.18);
+  }
+
+  #resultOverlay .times {
+    display: flex; gap: 22px; flex-wrap: wrap; margin-top: 6px;
+  }
+  #resultOverlay .time-card {
+    flex: 1 1 220px; min-width: 220px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 18px; padding: 18px 22px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
+  }
+  #resultOverlay .time-card .label {
+    font-size: 14px; letter-spacing: 1.5px; text-transform: uppercase;
+    color: #8fb7a2; font-weight: 700; margin-bottom: 6px;
+  }
+  #resultOverlay .time-card .value {
+    font-size: clamp(34px, 3.6vw, 52px); font-weight: 800; color: #fff;
+    font-variant-numeric: tabular-nums;
+  }
+  #resultOverlay .time-card.in .value { color: #6ef0a0; }
+  #resultOverlay .time-card.out .value { color: #ff8a8a; }
+
+  #resultOverlay .footer {
+    position: absolute; bottom: 18px; left: 0; right: 0;
+    text-align: center; font-size: 13px; color: #7fae94; letter-spacing: 0.4px;
+  }
 
   .controls {
     flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 10px;
@@ -618,8 +690,9 @@ INDEX_HTML = """
   }
   button {
     padding: 10px 16px; font-size: 14px; font-weight: bold; border: none;
-    border-radius: 6px; cursor: pointer; color: #fff;
+    border-radius: 8px; cursor: pointer; color: #fff; transition: filter 0.15s;
   }
+  button:hover { filter: brightness(1.15); }
   #modeBtn { background: #008cff; }
   #modeBtn.IN { background: #00a000; }
   #modeBtn.OUT { background: #c80000; }
@@ -628,12 +701,12 @@ INDEX_HTML = """
   #fsBtn { background: #333; }
 
   .status {
-    flex: 0 0 auto; font-size: 13px; color: #aaa; text-align: center;
+    flex: 0 0 auto; font-size: 13px; color: #8aa; text-align: center;
   }
   #toast {
     position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
     background: #237023; padding: 12px 24px; border-radius: 6px;
-    font-weight: bold; display: none; z-index: 99;
+    font-weight: bold; display: none; z-index: 300;
   }
 </style>
 </head>
@@ -641,18 +714,6 @@ INDEX_HTML = """
 <div class="wrap">
   <div class="video-box">
     <img id="stream" src="/video_feed" alt="Camera stream">
-    <div id="studentPanel">
-      <img id="spImg" src="" alt="Student picture">
-      <div class="info">
-        <div class="name" id="spName">—</div>
-        <div class="line">
-          <span class="badge PRESENT" id="spBadge">PRESENT</span>
-          <span id="spSession"></span>
-        </div>
-        <div class="line">Time In: <strong id="spIn">—</strong></div>
-        <div class="line">Time Out: <strong id="spOut">—</strong></div>
-      </div>
-    </div>
   </div>
   <div class="controls">
     <button id="modeBtn" onclick="toggleMode()">MODE: AUTO IN/OUT</button>
@@ -662,11 +723,47 @@ INDEX_HTML = """
   </div>
   <div class="status" id="status">Loading status...</div>
 </div>
+
+<!-- FULLSCREEN STUDENT RESULT OVERLAY -->
+<div id="resultOverlay">
+  <div class="top-bar">
+    <span class="brand">ATTENDANCE SCANNER</span>
+    <span id="roClock">--:--:--</span>
+  </div>
+  <div class="content">
+    <div class="photo-wrap">
+      <img id="roImg" src="" alt="Student picture">
+    </div>
+    <div class="details">
+      <div>
+        <div class="student-name" id="roName">—</div>
+        <div class="student-id" id="roId"></div>
+      </div>
+      <div class="badge-row">
+        <span class="badge PRESENT" id="roBadge">PRESENT</span>
+        <span class="session-chip" id="roSession"></span>
+      </div>
+      <div class="times">
+        <div class="time-card in">
+          <div class="label">Time In</div>
+          <div class="value" id="roIn">—</div>
+        </div>
+        <div class="time-card out">
+          <div class="label">Time Out</div>
+          <div class="value" id="roOut">—</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="footer">Philippine Time (UTC+8) • Scan result</div>
+</div>
+
 <div id="toast"></div>
 
 <script>
 let currentMode = "AUTO";
-let panelHideTimer = null;
+let overlayHideTimer = null;
+let lastScanTimestamp = 0;
 
 function showToast(msg) {
   const t = document.getElementById("toast");
@@ -707,7 +804,7 @@ function openEdit() {
     .then(r => r.json())
     .then(d => {
       const s = d.sessions;
-      let html = "<h3>Edit 4 Sessions Time</h3>";
+      let html = "<h3 style='margin-top:0'>Edit 4 Sessions Time</h3>";
       html += "<table border='1' cellpadding='6' style='border-collapse:collapse;color:#fff;'>";
       html += "<tr><th>Session</th><th>Start</th><th>End</th><th>Late After</th></tr>";
       s.forEach((sess, i) => {
@@ -720,12 +817,12 @@ function openEdit() {
       });
       html += "</table>";
       html += "<p style='font-size:12px;color:#aaa;'>Use HH:MM:SS format.</p>";
-      html += "<button onclick='saveSessions()'>Save</button> <button onclick='closeEdit()'>Cancel</button>";
+      html += "<button style='background:#1f8b4c;margin-right:8px' onclick='saveSessions()'>Save</button> <button style='background:#555' onclick='closeEdit()'>Cancel</button>";
 
       const div = document.createElement("div");
       div.id = "editModal";
-      div.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,0.8);display:flex;align-items:center;justify-content:center;z-index:100;";
-      div.innerHTML = "<div style='background:#222;padding:20px;border-radius:8px;'>" + html + "</div>";
+      div.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,0.8);display:flex;align-items:center;justify-content:center;z-index:250;";
+      div.innerHTML = "<div style='background:#1b242c;padding:22px;border-radius:12px;'>" + html + "</div>";
       document.body.appendChild(div);
     });
 }
@@ -760,21 +857,23 @@ function saveSessions() {
     });
 }
 
-// --- STUDENT INFO PANEL ---
-function showStudentPanel(info) {
-  const panel = document.getElementById("studentPanel");
-  const img = document.getElementById("spImg");
-  const nameEl = document.getElementById("spName");
-  const badge = document.getElementById("spBadge");
-  const sessEl = document.getElementById("spSession");
-  const inEl = document.getElementById("spIn");
-  const outEl = document.getElementById("spOut");
+// --- FULLSCREEN STUDENT RESULT OVERLAY ---
+function showResultOverlay(info) {
+  const overlay = document.getElementById("resultOverlay");
+  const img = document.getElementById("roImg");
+  const nameEl = document.getElementById("roName");
+  const idEl = document.getElementById("roId");
+  const badge = document.getElementById("roBadge");
+  const sessEl = document.getElementById("roSession");
+  const inEl = document.getElementById("roIn");
+  const outEl = document.getElementById("roOut");
 
   nameEl.textContent = info.name || ("Student " + info.student_id);
-  sessEl.textContent = info.session ? ("Session: " + info.session) : "";
+  idEl.textContent = "ID: " + (info.student_id || "—");
 
   badge.textContent = info.status || "";
   badge.className = "badge " + (info.status || "PRESENT");
+  sessEl.textContent = info.session ? ("Session: " + info.session) : "";
 
   inEl.textContent = info.time_in || "—";
   outEl.textContent = info.time_out || "—";
@@ -786,22 +885,33 @@ function showStudentPanel(info) {
     img.style.display = "none";
   }
 
-  panel.style.display = "flex";
+  overlay.style.display = "flex";
 
-  if (panelHideTimer) clearTimeout(panelHideTimer);
-  panelHideTimer = setTimeout(() => {
-    panel.style.display = "none";
-  }, 8000);
+  if (overlayHideTimer) clearTimeout(overlayHideTimer);
+  overlayHideTimer = setTimeout(() => {
+    overlay.style.display = "none";
+  }, 10000);
 }
 
+// Live PH clock in the overlay top bar
+setInterval(() => {
+  const now = new Date();
+  // Convert to Philippine Time explicitly
+  const ph = new Date(now.getTime() + (now.getTimezoneOffset() * 60000) + (8 * 3600000));
+  const hh = String(ph.getHours()).padStart(2, "0");
+  const mm = String(ph.getMinutes()).padStart(2, "0");
+  const ss = String(ph.getSeconds()).padStart(2, "0");
+  const el = document.getElementById("roClock");
+  if (el) el.textContent = "PH " + hh + ":" + mm + ":" + ss;
+}, 1000);
+
 // Poll status + last scan every 1 second
-let lastSeenTimestamp = 0;
 setInterval(() => {
   fetch("/api/status")
     .then(r => r.json())
     .then(d => {
       document.getElementById("status").textContent =
-        "Session: " + d.session + " | Time: " + d.time + " | Mode: " + d.mode;
+        "Session: " + d.session + " | PH Time: " + d.time + " | Mode: " + d.mode;
       if (d.mode !== currentMode) {
         currentMode = d.mode;
         const btn = document.getElementById("modeBtn");
@@ -814,9 +924,9 @@ setInterval(() => {
   fetch("/api/last_scan")
     .then(r => r.json())
     .then(d => {
-      if (d && d.timestamp && d.timestamp !== lastSeenTimestamp) {
-        lastSeenTimestamp = d.timestamp;
-        showStudentPanel(d);
+      if (d && d.timestamp && d.timestamp !== lastScanTimestamp) {
+        lastScanTimestamp = d.timestamp;
+        showResultOverlay(d);
       }
     })
     .catch(() => {});
@@ -840,7 +950,7 @@ def index():
 
 @app.route("/api/status")
 def api_status():
-    now_dt = datetime.now()
+    now_dt = ph_now()
     curr_sess, _ = get_current_session_info(now_dt)
     return jsonify({
         "session": curr_sess,
@@ -962,8 +1072,8 @@ def process_frame(frame):
                     student_id = known_student_ids[best_match_index]
                     selected_mode = scan_modes[scan_mode_index]
 
-                    # Determine 1 of 4 Sessions & Late status locally
-                    now_dt = datetime.now()
+                    # Determine 1 of 4 Sessions & Late status locally (PH Time)
+                    now_dt = ph_now()
                     today_date = now_dt.strftime("%Y-%m-%d")
                     session_val, is_late = get_current_session_info(now_dt)
 
