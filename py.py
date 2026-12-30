@@ -514,7 +514,8 @@ def draw_controls_overlay(frame, banner_text=""):
             2,
         )
 
-    # Bottom buttons REMOVED from OpenCV overlay (moved to HTML controls)
+    # Bottom buttons are drawn in the HTML now (not OpenCV).
+    # Keep button_rects empty so mouse clicks on the raw stream don't trigger anything.
     button_rects.clear()
 
 # --- CAMERA HELPER ---
@@ -710,7 +711,9 @@ INDEX_HTML = """
     background: radial-gradient(circle at 50% 30%, #123a26 0%, #07130d 60%, #000 100%);
     padding: 24px; box-sizing: border-box;
     animation: fadeIn 0.35s ease-out;
+    pointer-events: none;  /* allow clicks on controls underneath */
   }
+  #resultOverlay.visible { pointer-events: auto; }
   @keyframes fadeIn { from { opacity: 0; transform: scale(0.97); } to { opacity: 1; transform: scale(1); } }
 
   #resultOverlay .top-bar {
@@ -789,6 +792,7 @@ INDEX_HTML = """
   .controls {
     flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 10px;
     justify-content: center; align-items: center;
+    position: relative; z-index: 10;  /* stay above overlays while hidden */
   }
   button {
     padding: 10px 16px; font-size: 14px; font-weight: bold; border: none;
@@ -799,7 +803,6 @@ INDEX_HTML = """
   #modeBtn.IN { background: #00a000; }
   #modeBtn.OUT { background: #c80000; }
   #editBtn { background: #a05014; }
-  #syncBtn { background: #5a5a5a; }
   #fsBtn { background: #333; }
   #absentBtn { background: #c0392b; }
 
@@ -821,7 +824,6 @@ INDEX_HTML = """
   <div class="controls">
     <button id="modeBtn" onclick="toggleMode()">MODE: AUTO IN/OUT</button>
     <button id="editBtn" onclick="openEdit()">EDIT 4 SESSIONS</button>
-    <button id="syncBtn" onclick="syncDB()">SYNC DB</button>
     <button id="fsBtn" onclick="goFullscreen()">FULLSCREEN</button>
     <button id="absentBtn" onclick="stopAndAbsent()">STOP & MARK ABSENT</button>
   </div>
@@ -863,7 +865,7 @@ INDEX_HTML = """
 </div>
 
 <!-- FULLSCREEN ABSENT CONFIRMATION OVERLAY -->
-<div id="absentOverlay" style="position:fixed;inset:0;z-index:400;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,0.92);padding:24px;box-sizing:border-box;">
+<div id="absentOverlay" style="position:fixed;inset:0;z-index:400;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,0.92);padding:24px;box-sizing:border-box;pointer-events:auto;">
   <h2 style="margin:0 0 12px;font-size:32px;color:#fff;">Mark ABSENT for unscanned students?</h2>
   <p style="margin:0 0 24px;color:#aaa;text-align:center;max-width:700px;">
     This will mark every student who was <b>not scanned today</b> as <b style="color:#ffb3b3;">ABSENT</b>
@@ -909,12 +911,6 @@ function toggleMode() {
       btn.textContent = d.mode === "AUTO" ? "MODE: AUTO IN/OUT"
         : (d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT");
     });
-}
-
-function syncDB() {
-  fetch("/api/sync_db", { method: "POST" })
-    .then(r => r.json())
-    .then(d => showToast("Sync: " + d.message));
 }
 
 function openEdit() {
@@ -993,7 +989,7 @@ function confirmAbsent() {
     .then(d => {
       if (d.status === "success") {
         showToast("Marked ABSENT: " + d.marked_count + " student(s)");
-        alert("ABSENT marking complete.\n\nMarked: " + d.marked_count + "\nAlready present/late: " + d.present_count + "\nFailed: " + d.failed_count);
+        alert("ABSENT marking complete.\\n\\nMarked: " + d.marked_count + "\\nAlready present/late: " + d.present_count + "\\nFailed: " + d.failed_count);
       } else {
         alert("Error: " + d.message);
       }
@@ -1029,10 +1025,12 @@ function showResultOverlay(info) {
   }
 
   overlay.style.display = "flex";
+  overlay.classList.add("visible");
 
   if (overlayHideTimer) clearTimeout(overlayHideTimer);
   overlayHideTimer = setTimeout(() => {
     overlay.style.display = "none";
+    overlay.classList.remove("visible");
   }, 10000);
 }
 
@@ -1044,7 +1042,6 @@ function updateClock() {
   if (serverPhTime) {
     el.textContent = "PH " + serverPhTime;
   } else {
-    // Convert browser time to PH time (UTC+8)
     const now = new Date();
     const phMs = now.getTime() + (now.getTimezoneOffset() * 60000) + (8 * 3600000);
     const ph = new Date(phMs);
@@ -1066,7 +1063,7 @@ setInterval(() => {
   fetch("/api/status")
     .then(r => r.json())
     .then(d => {
-      serverPhTime = d.time; // 12-hour PH time string from server
+      serverPhTime = d.time;
       updateClock();
       document.getElementById("status").textContent =
         "Session: " + d.session + " | PH Time: " + d.time + " | Mode: " + d.mode;
@@ -1112,7 +1109,7 @@ def api_status():
     curr_sess, _ = get_current_session_info(now_dt)
     return jsonify({
         "session": curr_sess,
-        "time": now_dt.strftime("%I:%M:%S %p"),  # 12-hour PH time, e.g. 04:00:00 PM
+        "time": now_dt.strftime("%I:%M:%S %p"),
         "mode": scan_modes[scan_mode_index],
     })
 
@@ -1215,12 +1212,10 @@ def api_mark_absent():
     failed_count = 0
 
     for sid in missing_ids:
-        # Update local state immediately
         checked_in_students.add(sid)
         scan_key = f"{today_date}:{sid}:{curr_sess}:IN"
         completed_scan_keys.add(scan_key)
 
-        # API call (synchronous here is okay because this is user-triggered)
         try:
             payload = {
                 "action": "log_attendance",
@@ -1244,7 +1239,6 @@ def api_mark_absent():
             failed_count += 1
             print(f"[ABSENT] {sid} -> API error: {e}")
 
-        # Send ABSENT SMS
         _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str)
 
     save_scanned_cache()
@@ -1292,16 +1286,14 @@ def _handle_recognized_face(student_id, now_dt):
         return
 
     last_scan_time[student_id] = current_time
-    scan_time_str = now_dt.strftime("%I:%M:%S %p")  # 12-hour PH time
+    scan_time_str = now_dt.strftime("%I:%M:%S %p")
 
     if do_time_in:
-        # CHECK-IN / TIME IN
         checked_in_students.add(student_id)
         timed_out_students.discard(student_id)
         status = "LATE" if is_late else "PRESENT"
         print(f"[MATCH FOUND - TIME IN ({session_val})] Student ID: {student_id} ({status}) at {scan_time_str}. Sending to website API...")
     else:
-        # TIME-OUT (Leaving)
         timed_out_students.add(student_id)
         checked_in_students.add(student_id)
         status = "TIME_OUT"
@@ -1313,7 +1305,6 @@ def _handle_recognized_face(student_id, now_dt):
     scan_done_banner = f"SCAN DONE: Student {student_id} ({status} - {session_val})"
     scan_done_banner_until = time.time() + 4.0
 
-    # Update the on-screen student panel info (picture + times)
     prev = dict(last_scan_info)
     if prev.get("student_id") == student_id and prev.get("session") == session_val:
         time_in_val = prev.get("time_in") or (scan_time_str if do_time_in else "")
@@ -1332,7 +1323,6 @@ def _handle_recognized_face(student_id, now_dt):
         "timestamp": time.time(),
     }
 
-    # Send attendance log request to API safely (in background thread to keep scanning smooth)
     def _send_log():
         try:
             payload = {
@@ -1354,7 +1344,6 @@ def _handle_recognized_face(student_id, now_dt):
 
     threading.Thread(target=_send_log, daemon=True).start()
 
-    # Send SMS notification to the student's phone number
     _send_sms_notification(student_id, status, session_val, scan_time_str)
 
 
@@ -1364,13 +1353,11 @@ def process_frame(frame):
 
     if (time.time() - last_auto_sync_time) >= AUTO_SYNC_INTERVAL_SECONDS:
         last_auto_sync_time = time.time()
-        # Run API sync in background so it never blocks the video stream
         threading.Thread(target=sync_attendance_from_api, args=(True,), daemon=True).start()
 
     frame_count += 1
     banner_active = scan_done_banner if time.time() < scan_done_banner_until else ""
 
-    # Run recognition on EVERY frame (but smaller) for faster response
     small_frame = cv2.resize(frame, (0, 0), fx=0.2, fy=0.2)
     rgb_small_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
 
