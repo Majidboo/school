@@ -62,6 +62,11 @@ HEADERS = {
     "Referer": "https://phronesis-pre-schooler.kesug.com/",
 }
 
+# --- PHILSMS CONFIGURATION ---
+PHILSMS_API_KEY = os.environ.get("PHILSMS_API_KEY", "7112|JHDuIZIGzPqfsqhRDWnWBUKMgne8SouOyzFQbK0Cf58e076e")
+PHILSMS_SENDER_ID = os.environ.get("PHILSMS_SENDER_ID", "PPTC SCHOOL")
+PHILSMS_ENDPOINT = "https://dashboard.philsms.com/api/v3/"
+
 print("[INFO] Fetching student profiles from website API...")
 
 KNOWN_FACES_DIR = "known_faces"
@@ -113,6 +118,9 @@ today_date = ph_date_now()
 
 # Cache of student names (populated when students are fetched)
 student_names = {}
+
+# Cache of student phone numbers (populated when students are fetched)
+student_phones = {}
 
 # Cache of student face image file paths (for the on-screen picture)
 student_images = {}
@@ -225,6 +233,9 @@ try:
                 synced_student_ids.add(safe_sid)
                 # Cache the name so we can send it on log_attendance
                 student_names[safe_sid] = s.get("first_name", "")
+                # Cache the phone number for SMS notifications
+                phone_val = s.get("phone") or s.get("contact_number") or s.get("phone_number") or ""
+                student_phones[safe_sid] = str(phone_val).strip()
 
             img_data = s.get("face_image")
 
@@ -601,6 +612,86 @@ def _student_image_url(student_id):
     if student_id and student_id in student_images:
         return f"/student_image/{student_id}"
     return ""
+
+# --- PHILSMS SMS NOTIFICATION ---
+def send_philsms_sms(phone_number, message):
+    """
+    Send an SMS via PhilSMS API v3.
+    Phone format: 639XXXXXXXXX (no + sign, no leading 0).
+    Returns True on success, False on failure.
+    """
+    if not phone_number:
+        print("[SMS] No phone number for student, skipping.")
+        return False
+
+    # Normalize phone number to 639XXXXXXXXX format
+    clean = str(phone_number).strip().replace(" ", "").replace("-", "")
+    if clean.startswith("+63"):
+        clean = clean[1:]  # remove +
+    elif clean.startswith("09"):
+        clean = "63" + clean[1:]
+    elif clean.startswith("9") and len(clean) == 10:
+        clean = "63" + clean
+    elif not clean.startswith("63"):
+        clean = "63" + clean
+
+    if len(clean) != 12 or not clean.isdigit():
+        print(f"[SMS] Invalid phone number format: {phone_number} -> {clean}")
+        return False
+
+    payload = {
+        "recipient": clean,
+        "sender_id": PHILSMS_SENDER_ID,
+        "type": "plain",
+        "message": message,
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": f"Bearer {PHILSMS_API_KEY}",
+    }
+
+    try:
+        resp = requests.post(PHILSMS_ENDPOINT, json=payload, headers=headers, timeout=15)
+        print(f"[SMS] PhilSMS HTTP {resp.status_code} -> {clean}")
+        try:
+            body = resp.json()
+            print(f"[SMS] Response: {body}")
+        except ValueError:
+            print(f"[SMS] Non-JSON response: {resp.text[:200]}")
+        return resp.status_code == 200
+    except Exception as e:
+        print(f"[SMS] Error sending to {clean}: {e}")
+        return False
+
+
+def _send_sms_notification(student_id, status, session_val, time_str):
+    """Build the SMS message and send it in a background thread."""
+    phone = student_phones.get(student_id, "")
+    if not phone:
+        print(f"[SMS] No phone cached for student {student_id}, skipping SMS.")
+        return
+
+    name = student_names.get(student_id, "").strip() or f"Student {student_id}"
+
+    if status == "TIME_OUT":
+        msg = (
+            f"Hi {name}, your child {student_id} has timed out from {session_val} "
+            f"at {time_str} (Philippine Time). Thank you."
+        )
+    elif status == "LATE":
+        msg = (
+            f"Hi {name}, your child {student_id} checked in LATE for {session_val} "
+            f"at {time_str} (Philippine Time)."
+        )
+    else:
+        msg = (
+            f"Hi {name}, your child {student_id} checked in for {session_val} "
+            f"at {time_str} (Philippine Time)."
+        )
+
+    threading.Thread(target=send_philsms_sms, args=(phone, msg), daemon=True).start()
+
 
 INDEX_HTML = """
 <!DOCTYPE html>
@@ -1167,6 +1258,9 @@ def _handle_recognized_face(student_id, now_dt):
             print(f"[API ERROR]: {api_err}")
 
     threading.Thread(target=_send_log, daemon=True).start()
+
+    # Send SMS notification to the student's phone number
+    _send_sms_notification(student_id, status, session_val, scan_time_str)
 
 
 def process_frame(frame):
