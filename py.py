@@ -651,35 +651,40 @@ def send_philsms_sms(phone_number, message):
 
 
 def _send_sms_notification(student_id, status, session_val, time_str):
-    """Build the SMS message and send it in a background thread."""
+    """
+    Build the SMS message and send it in a background thread.
+
+    Message format (per student request):
+      - TIME IN / PRESENT: "Good day. (Student Name) TIME IN at 7:05 AM, Dec 30, 2026"
+      - LATE:              "Good day. (Student Name) LATE TIME IN at 7:05 AM, Dec 30, 2026"
+      - TIME OUT:          "Good day. (Student Name) TIME OUT at 9:05 AM, Dec 30, 2026"
+      - ABSENT:            "Good day. (Student Name) ABSENT at 7:05 AM, Dec 30, 2026"
+    """
     phone = student_phones.get(student_id, "")
     if not phone:
         print(f"[SMS] No phone cached for student {student_id}, skipping SMS.")
         return
 
-    name = student_names.get(student_id, "").strip() or f"Student {student_id}"
+    # Student name: cached first_name + student_id
+    first = student_names.get(student_id, "").strip()
+    student_display = first if first else f"Student {student_id}"
 
-    # Include PRESENT / ABSENT / LATE / TIME_OUT explicitly
+    # Philippine date/time string, e.g. "7:05 AM, Dec 30, 2026"
+    now_dt = ph_now()
+    # Convert 12-hour + remove leading zero on hour to match "7:05 AM" style
+    time_part = now_dt.strftime("%I:%M %p").lstrip("0")
+    date_part = now_dt.strftime("%b %d, %Y")
+    when_str = f"{time_part}, {date_part}"
+
     if status == "TIME_OUT":
-        msg = (
-            f"Hi {name}, your child {student_id} has TIMED OUT from {session_val} "
-            f"at {time_str} (Philippine Time). Thank you."
-        )
+        msg = f"Good day. ({student_display}) TIME OUT at {when_str}"
     elif status == "LATE":
-        msg = (
-            f"Hi {name}, your child {student_id} was marked LATE for {session_val} "
-            f"at {time_str} (Philippine Time)."
-        )
+        msg = f"Good day. ({student_display}) LATE TIME IN at {when_str}"
     elif status == "ABSENT":
-        msg = (
-            f"Hi {name}, your child {student_id} was marked ABSENT for {session_val} "
-            f"today ({time_str} Philippine Time)."
-        )
+        msg = f"Good day. ({student_display}) ABSENT at {when_str}"
     else:
-        msg = (
-            f"Hi {name}, your child {student_id} was marked PRESENT for {session_val} "
-            f"at {time_str} (Philippine Time)."
-        )
+        # PRESENT / default TIME IN
+        msg = f"Good day. ({student_display}) TIME IN at {when_str}"
 
     threading.Thread(target=send_philsms_sms, args=(phone, msg), daemon=True).start()
 
