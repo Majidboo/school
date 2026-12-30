@@ -514,32 +514,8 @@ def draw_controls_overlay(frame, banner_text=""):
             2,
         )
 
-    # Bottom clickable buttons
-    btn_y1 = max(45, h - 55)
-    btn_y2 = max(85, h - 15)
-
-    # Button 1: Time In / Time Out / Auto toggle
-    m_x1, m_x2 = 15, 235
-    m_color = (0, 140, 255) if current_mode == "AUTO" else ((0, 160, 0) if current_mode == "IN" else (0, 0, 200))
-    cv2.rectangle(frame, (m_x1, btn_y1), (m_x2, btn_y2), m_color, -1)
-    cv2.rectangle(frame, (m_x1, btn_y1), (m_x2, btn_y2), (255, 255, 255), 2)
-    mode_label = "MODE: AUTO IN/OUT" if current_mode == "AUTO" else ("BUTTON: TIME IN" if current_mode == "IN" else "BUTTON: TIME OUT")
-    cv2.putText(frame, mode_label, (m_x1 + 10, btn_y1 + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    button_rects["mode_btn"] = (m_x1, btn_y1, m_x2, btn_y2)
-
-    # Button 2: Edit 4 Sessions
-    e_x1, e_x2 = 250, 450
-    cv2.rectangle(frame, (e_x1, btn_y1), (e_x2, btn_y2), (160, 80, 20), -1)
-    cv2.rectangle(frame, (e_x1, btn_y1), (e_x2, btn_y2), (255, 255, 255), 2)
-    cv2.putText(frame, "EDIT 4 SESSIONS", (e_x1 + 14, btn_y1 + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    button_rects["edit_btn"] = (e_x1, btn_y1, e_x2, btn_y2)
-
-    # Button 3: Sync DB
-    s_x1, s_x2 = 465, 595
-    cv2.rectangle(frame, (s_x1, btn_y1), (s_x2, btn_y2), (90, 90, 90), -1)
-    cv2.rectangle(frame, (s_x1, btn_y1), (s_x2, btn_y2), (255, 255, 255), 2)
-    cv2.putText(frame, "SYNC DB", (s_x1 + 18, btn_y1 + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-    button_rects["sync_btn"] = (s_x1, btn_y1, s_x2, btn_y2)
+    # Bottom buttons REMOVED from OpenCV overlay (moved to HTML controls)
+    button_rects.clear()
 
 # --- CAMERA HELPER ---
 def open_camera():
@@ -682,19 +658,25 @@ def _send_sms_notification(student_id, status, session_val, time_str):
 
     name = student_names.get(student_id, "").strip() or f"Student {student_id}"
 
+    # Include PRESENT / ABSENT / LATE / TIME_OUT explicitly
     if status == "TIME_OUT":
         msg = (
-            f"Hi {name}, your child {student_id} has timed out from {session_val} "
+            f"Hi {name}, your child {student_id} has TIMED OUT from {session_val} "
             f"at {time_str} (Philippine Time). Thank you."
         )
     elif status == "LATE":
         msg = (
-            f"Hi {name}, your child {student_id} checked in LATE for {session_val} "
+            f"Hi {name}, your child {student_id} was marked LATE for {session_val} "
             f"at {time_str} (Philippine Time)."
+        )
+    elif status == "ABSENT":
+        msg = (
+            f"Hi {name}, your child {student_id} was marked ABSENT for {session_val} "
+            f"today ({time_str} Philippine Time)."
         )
     else:
         msg = (
-            f"Hi {name}, your child {student_id} checked in for {session_val} "
+            f"Hi {name}, your child {student_id} was marked PRESENT for {session_val} "
             f"at {time_str} (Philippine Time)."
         )
 
@@ -772,6 +754,7 @@ INDEX_HTML = """
   #resultOverlay .badge.PRESENT { background: #1f8b4c; color: #fff; }
   #resultOverlay .badge.LATE { background: #d98a00; color: #1a1200; }
   #resultOverlay .badge.TIME_OUT { background: #b02a2a; color: #fff; }
+  #resultOverlay .badge.ABSENT { background: #6c757d; color: #fff; }
   #resultOverlay .session-chip {
     padding: 8px 18px; border-radius: 999px; font-size: 16px; font-weight: 700;
     background: rgba(255,255,255,0.1); color: #cfe9da; border: 1px solid rgba(255,255,255,0.18);
@@ -818,6 +801,7 @@ INDEX_HTML = """
   #editBtn { background: #a05014; }
   #syncBtn { background: #5a5a5a; }
   #fsBtn { background: #333; }
+  #absentBtn { background: #c0392b; }
 
   .status {
     flex: 0 0 auto; font-size: 13px; color: #8aa; text-align: center;
@@ -839,6 +823,7 @@ INDEX_HTML = """
     <button id="editBtn" onclick="openEdit()">EDIT 4 SESSIONS</button>
     <button id="syncBtn" onclick="syncDB()">SYNC DB</button>
     <button id="fsBtn" onclick="goFullscreen()">FULLSCREEN</button>
+    <button id="absentBtn" onclick="stopAndAbsent()">STOP & MARK ABSENT</button>
   </div>
   <div class="status" id="status">Loading status...</div>
 </div>
@@ -875,6 +860,19 @@ INDEX_HTML = """
     </div>
   </div>
   <div class="footer">Philippine Time (UTC+8) • Scan result</div>
+</div>
+
+<!-- FULLSCREEN ABSENT CONFIRMATION OVERLAY -->
+<div id="absentOverlay" style="position:fixed;inset:0;z-index:400;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,0.92);padding:24px;box-sizing:border-box;">
+  <h2 style="margin:0 0 12px;font-size:32px;color:#fff;">Mark ABSENT for unscanned students?</h2>
+  <p style="margin:0 0 24px;color:#aaa;text-align:center;max-width:700px;">
+    This will mark every student who was <b>not scanned today</b> as <b style="color:#ffb3b3;">ABSENT</b>
+    and send an SMS notification (PRESENT / ABSENT / LATE). This action cannot be undone.
+  </p>
+  <div style="display:flex;gap:16px;">
+    <button style="background:#c0392b;padding:14px 28px;font-size:16px;" onclick="confirmAbsent()">YES, MARK ABSENT</button>
+    <button style="background:#555;padding:14px 28px;font-size:16px;" onclick="closeAbsentOverlay()">Cancel</button>
+  </div>
 </div>
 
 <div id="toast"></div>
@@ -971,6 +969,31 @@ function saveSessions() {
       if (d.status === "success") {
         showToast("4-session schedule updated!");
         closeEdit();
+      } else {
+        alert("Error: " + d.message);
+      }
+    });
+}
+
+// --- STOP & MARK ABSENT FLOW ---
+function stopAndAbsent() {
+  const ov = document.getElementById("absentOverlay");
+  ov.style.display = "flex";
+  if (!document.fullscreenElement) goFullscreen();
+}
+
+function closeAbsentOverlay() {
+  document.getElementById("absentOverlay").style.display = "none";
+}
+
+function confirmAbsent() {
+  closeAbsentOverlay();
+  fetch("/api/mark_absent", { method: "POST" })
+    .then(r => r.json())
+    .then(d => {
+      if (d.status === "success") {
+        showToast("Marked ABSENT: " + d.marked_count + " student(s)");
+        alert("ABSENT marking complete.\n\nMarked: " + d.marked_count + "\nAlready present/late: " + d.present_count + "\nFailed: " + d.failed_count);
       } else {
         alert("Error: " + d.message);
       }
@@ -1170,6 +1193,70 @@ def api_set_sessions():
     session_schedules = updated
     save_session_schedules(session_schedules)
     return jsonify({"status": "success", "message": "Sessions updated."})
+
+
+# --- NEW: STOP & MARK ABSENT FOR UNSCANNED STUDENTS ---
+@app.route("/api/mark_absent", methods=["POST"])
+def api_mark_absent():
+    """
+    Mark every student who was NOT scanned today as ABSENT.
+    Sends log_attendance with status=ABSENT for each missing student.
+    Also sends an SMS notification (with ABSENT word).
+    """
+    now_dt = ph_now()
+    curr_sess, _ = get_current_session_info(now_dt)
+    scan_time_str = now_dt.strftime("%I:%M:%S %p")
+
+    all_ids = set(known_student_ids) | set(student_names.keys())
+    already_present = set(checked_in_students)
+    missing_ids = sorted(all_ids - already_present)
+
+    marked_count = 0
+    failed_count = 0
+
+    for sid in missing_ids:
+        # Update local state immediately
+        checked_in_students.add(sid)
+        scan_key = f"{today_date}:{sid}:{curr_sess}:IN"
+        completed_scan_keys.add(scan_key)
+
+        # API call (synchronous here is okay because this is user-triggered)
+        try:
+            payload = {
+                "action": "log_attendance",
+                "student_id": sid,
+                "status": "ABSENT",
+                "session": curr_sess,
+                "sname": student_names.get(sid, ""),
+            }
+            resp = make_api_request(API_URL, payload)
+            try:
+                res = resp.json()
+                if res.get("status") == "success":
+                    marked_count += 1
+                else:
+                    failed_count += 1
+                print(f"[ABSENT] {sid} -> {res.get('message')}")
+            except ValueError:
+                failed_count += 1
+                print(f"[ABSENT] {sid} -> non-JSON response")
+        except Exception as e:
+            failed_count += 1
+            print(f"[ABSENT] {sid} -> API error: {e}")
+
+        # Send ABSENT SMS
+        _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str)
+
+    save_scanned_cache()
+
+    return jsonify({
+        "status": "success",
+        "message": f"Marked ABSENT for {marked_count} student(s).",
+        "marked_count": marked_count,
+        "present_count": len(already_present),
+        "failed_count": failed_count,
+        "missing_ids": missing_ids,
+    })
 
 
 def _handle_recognized_face(student_id, now_dt):
