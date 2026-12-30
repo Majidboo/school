@@ -62,10 +62,10 @@ HEADERS = {
     "Referer": "https://phronesis-pre-schooler.kesug.com/",
 }
 
-# --- PHILSMS CONFIGURATION ---
-PHILSMS_API_KEY = os.environ.get("PHILSMS_API_KEY", "7112|JHDuIZIGzPqfsqhRDWnWBUKMgne8SouOyzFQbK0Cf58e076e")
-PHILSMS_SENDER_ID = os.environ.get("PHILSMS_SENDER_ID", "PhilSMS")
-PHILSMS_ENDPOINT = "https://dashboard.philsms.com/api/v3/sms/send"
+# --- UNISMS / PHILSMS CONFIGURATION ---
+PHILSMS_API_KEY = os.environ.get("PHILSMS_API_KEY", "sk_YK8Mtru5QrHRdU_y2bvWJ7DV7ZfqqY90Y6EBiLdUnV9sfioPxYGn4tiWy0CN5BPHRd56UNEnuejiRU97rPIILA-3375")
+PHILSMS_SENDER_ID = os.environ.get("PHILSMS_SENDER_ID", "Unisoft")
+PHILSMS_ENDPOINT = "https://unismsapi.com/api/sms"
 
 print("[INFO] Fetching student profiles from website API...")
 
@@ -613,53 +613,61 @@ def _student_image_url(student_id):
         return f"/student_image/{student_id}"
     return ""
 
-# --- PHILSMS SMS NOTIFICATION ---
+# --- UNISMS / PHILSMS SMS NOTIFICATION (FIXED) ---
 def send_philsms_sms(phone_number, message):
     """
-    Send an SMS via PhilSMS API v3.
-    Phone format: 639XXXXXXXXX (no + sign, no leading 0).
+    Send an SMS via UniSMS API.
+    Uses HTTP Basic Auth (API key as username, empty password)
+    and correct payload fields: recipient, content, sender_id.
     Returns True on success, False on failure.
     """
     if not phone_number:
         print("[SMS] No phone number for student, skipping.")
         return False
 
-    # Normalize phone number to 639XXXXXXXXX format
+    # Normalize phone number to +639XXXXXXXXX format (UniSMS requirement)
     clean = str(phone_number).strip().replace(" ", "").replace("-", "")
-    if clean.startswith("+63"):
-        clean = clean[1:]  # remove +
-    elif clean.startswith("09"):
-        clean = "63" + clean[1:]
+    if clean.startswith("0"):
+        clean = "+63" + clean[1:]
     elif clean.startswith("9") and len(clean) == 10:
-        clean = "63" + clean
-    elif not clean.startswith("63"):
-        clean = "63" + clean
+        clean = "+63" + clean
+    elif clean.startswith("63") and not clean.startswith("+63"):
+        clean = "+" + clean
+    elif not clean.startswith("+63"):
+        clean = "+63" + clean
 
-    if len(clean) != 12 or not clean.isdigit():
+    # Validate final format
+    digits_only = clean.replace("+", "")
+    if len(digits_only) != 12 or not digits_only.isdigit() or not clean.startswith("+63"):
         print(f"[SMS] Invalid phone number format: {phone_number} -> {clean}")
         return False
 
     payload = {
         "recipient": clean,
+        "content": message,
         "sender_id": PHILSMS_SENDER_ID,
-        "type": "plain",
-        "message": message,
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": f"Bearer {PHILSMS_API_KEY}",
     }
 
     try:
-        resp = requests.post(PHILSMS_ENDPOINT, json=payload, headers=headers, timeout=15)
-        print(f"[SMS] PhilSMS HTTP {resp.status_code} -> {clean}")
+        # UniSMS requires HTTP Basic Auth: API key as username, empty password
+        resp = requests.post(
+            PHILSMS_ENDPOINT,
+            json=payload,
+            auth=(PHILSMS_API_KEY, ""),
+            timeout=15,
+        )
+        print(f"[SMS] UniSMS HTTP {resp.status_code} -> {clean}")
         try:
             body = resp.json()
             print(f"[SMS] Response: {body}")
+            # If error, surface a clear hint
+            if resp.status_code >= 400:
+                err = body.get("error") or body.get("message") or "unknown"
+                etype = body.get("type") or body.get("code") or ""
+                print(f"[SMS] FAILED ({etype}): {err}")
         except ValueError:
             print(f"[SMS] Non-JSON response: {resp.text[:200]}")
-        return resp.status_code == 200
+        return resp.status_code in (200, 201)
     except Exception as e:
         print(f"[SMS] Error sending to {clean}: {e}")
         return False
