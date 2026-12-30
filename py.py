@@ -64,8 +64,8 @@ HEADERS = {
 
 # --- PHILSMS CONFIGURATION ---
 PHILSMS_API_KEY = os.environ.get("PHILSMS_API_KEY", "7112|JHDuIZIGzPqfsqhRDWnWBUKMgne8SouOyzFQbK0Cf58e076e")
-PHILSMS_SENDER_ID = os.environ.get("PHILSMS_SENDER_ID", "PPTC SCHOOL")
-PHILSMS_ENDPOINT = "https://dashboard.philsms.com/api/v3/"
+PHILSMS_SENDER_ID = os.environ.get("PHILSMS_SENDER_ID", "PhilSMS")
+PHILSMS_ENDPOINT = "https://dashboard.philsms.com/api/v3/sms/send"
 
 print("[INFO] Fetching student profiles from website API...")
 
