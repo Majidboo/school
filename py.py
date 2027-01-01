@@ -480,8 +480,9 @@ def open_edit_sessions_dialog():
     save_session_schedules(session_schedules)
 
 # --- INTERACTIVE BUTTON STATE & MOUSE CALLBACK ---
-# Modes: "AUTO" (1st scan = Time In, 2nd scan = Time Out), "IN" (force Time In), "OUT" (force Time Out)
-scan_modes = ["AUTO", "IN", "OUT"]
+# Modes: "IN" (force Time In), "OUT" (force Time Out)
+# NOTE: "AUTO" was removed per request — the scanner now uses explicit IN / OUT buttons.
+scan_modes = ["IN", "OUT"]
 scan_mode_index = 0
 button_rects = {}
 pending_edit_sessions = False
@@ -490,7 +491,7 @@ pending_sync_db = False
 def on_mouse_click(event, x, y, flags, param):
     global scan_mode_index, pending_edit_sessions, pending_sync_db
     if event == cv2.EVENT_LBUTTONDOWN:
-        # 1. Time In / Time Out / Auto button
+        # 1. Time In / Time Out button
         if "mode_btn" in button_rects:
             x1, y1, x2, y2 = button_rects["mode_btn"]
             if x1 <= x <= x2 and y1 <= y <= y2:
@@ -607,16 +608,9 @@ _recognition_running = False
 _face_cache = {}
 _FACE_CACHE_TTL = 0.75  # seconds
 
-def _get_student_display_name(student_id):
-    """Best-effort display name: cached first_name + student_id."""
-    first = student_names.get(student_id, "").strip()
-    if first:
-        return f"{first} ({student_id})"
-    return f"Student {student_id}"
-
-def _format_sms_name(student_id):
+def _format_full_name(student_id):
     """
-    Build the SMS display name in "Last, First" format, e.g. 'Gaspar, Althea Mae'.
+    Build the full display name in "Last, First" format, e.g. 'Dalandang, Abdul Majid'.
     Falls back gracefully if last_name or first_name is missing.
     """
     first = student_names.get(student_id, "").strip()
@@ -629,6 +623,18 @@ def _format_sms_name(student_id):
     if first:
         return first
     return f"Student {student_id}"
+
+def _get_student_display_name(student_id):
+    """Display name: 'Last, First (student_id)' using the full name."""
+    full = _format_full_name(student_id)
+    return f"{full} ({student_id})"
+
+def _format_sms_name(student_id):
+    """
+    Build the SMS display name in "Last, First" format, e.g. 'Gaspar, Althea Mae'.
+    Falls back gracefully if last_name or first_name is missing.
+    """
+    return _format_full_name(student_id)
 
 def _student_image_url(student_id):
     """Return a URL that serves the student's face image, or empty string."""
@@ -914,13 +920,14 @@ INDEX_HTML = """
   }
 
   .controls {
-    flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 10px;
+    flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 14px;
     justify-content: center; align-items: center;
     position: relative; z-index: 10;
   }
   button {
-    padding: 10px 16px; font-size: 14px; font-weight: bold; border: none;
-    border-radius: 8px; cursor: pointer; color: #fff; transition: filter 0.15s;
+    padding: 16px 28px; font-size: 18px; font-weight: 800; border: none;
+    border-radius: 10px; cursor: pointer; color: #fff; transition: filter 0.15s;
+    min-width: 180px;
   }
   button:hover { filter: brightness(1.15); }
   #modeBtn { background: #008cff; }
@@ -931,7 +938,7 @@ INDEX_HTML = """
   #absentBtn { background: #c0392b; }
 
   .status {
-    flex: 0 0 auto; font-size: 13px; color: #8aa; text-align: center;
+    flex: 0 0 auto; font-size: 14px; color: #8aa; text-align: center;
   }
   #toast {
     position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
@@ -956,7 +963,7 @@ INDEX_HTML = """
     </div>
   </div>
   <div class="controls">
-    <button id="modeBtn" onclick="toggleMode()">MODE: AUTO IN/OUT</button>
+    <button id="modeBtn" onclick="toggleMode()">BUTTON: TIME IN</button>
     <button id="editBtn" onclick="openEdit()">EDIT 4 SESSIONS</button>
     <button id="fsBtn" onclick="goFullscreen()">FULLSCREEN</button>
     <button id="absentBtn" onclick="stopAndAbsent()">STOP & MARK ABSENT</button>
@@ -1017,7 +1024,7 @@ INDEX_HTML = """
 <div id="toast"></div>
 
 <script>
-let currentMode = "AUTO";
+let currentMode = "IN";
 let overlayHideTimer = null;
 let lastScanTimestamp = 0;
 let serverPhTime = "";
@@ -1045,8 +1052,7 @@ function toggleMode() {
       currentMode = d.mode;
       const btn = document.getElementById("modeBtn");
       btn.className = d.mode;
-      btn.textContent = d.mode === "AUTO" ? "MODE: AUTO IN/OUT"
-        : (d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT");
+      btn.textContent = d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT";
     });
 }
 
@@ -1219,8 +1225,7 @@ setInterval(() => {
         currentMode = d.mode;
         const btn = document.getElementById("modeBtn");
         btn.className = d.mode;
-        btn.textContent = d.mode === "AUTO" ? "MODE: AUTO IN/OUT"
-          : (d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT");
+        btn.textContent = d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT";
       }
     });
 
@@ -1421,17 +1426,12 @@ def _handle_recognized_face(student_id, now_dt):
     today_date_local = now_dt.strftime("%Y-%m-%d")
     session_val, is_late = get_current_session_info(now_dt)
 
-    # In AUTO mode, skip completely if the student has already checked in AND timed out today
-    if selected_mode == "AUTO" and student_id in timed_out_students:
-        return
-
+    # NOTE: "AUTO" mode was removed. Modes are only "IN" or "OUT".
     # Determine whether this scan is Time In or Time Out
     if selected_mode == "IN":
         do_time_in = True
-    elif selected_mode == "OUT":
-        do_time_in = False
     else:
-        do_time_in = student_id not in checked_in_students
+        do_time_in = False
 
     action_tag = "IN" if do_time_in else "OUT"
     scan_key = f"{today_date_local}:{student_id}:{session_val}:{action_tag}"
@@ -1463,7 +1463,7 @@ def _handle_recognized_face(student_id, now_dt):
             "student_id": student_id,
             "status": status,
             "session": session_val,
-            "sname": student_names.get(student_id, ""),
+            "sname": _format_full_name(student_id),
         }
         try:
             resp = make_api_request(API_URL, payload)
@@ -1481,7 +1481,7 @@ def _handle_recognized_face(student_id, now_dt):
                 # Already done / already checked in -> DO NOT send SMS, show ALREADY DONE
                 completed_scan_keys.add(scan_key)
                 save_scanned_cache()
-                scan_done_banner = f"ALREADY DONE: Student {student_id}"
+                scan_done_banner = f"ALREADY DONE: {_format_full_name(student_id)}"
                 scan_done_banner_until = time.time() + 4.0
 
                 prev = dict(last_scan_info)
@@ -1509,7 +1509,7 @@ def _handle_recognized_face(student_id, now_dt):
             completed_scan_keys.add(scan_key)
             save_scanned_cache()
 
-            scan_done_banner = f"SCAN DONE: Student {student_id} ({status} - {session_val})"
+            scan_done_banner = f"SCAN DONE: {_format_full_name(student_id)} ({status} - {session_val})"
             scan_done_banner_until = time.time() + 4.0
 
             prev = dict(last_scan_info)
