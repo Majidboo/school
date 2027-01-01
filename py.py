@@ -121,6 +121,9 @@ today_date = ph_date_now()
 # Cache of student names (populated when students are fetched)
 student_names = {}
 
+# Cache of student last names (NEW: for "Last, First" SMS format)
+student_last_names = {}
+
 # Cache of student phone numbers (populated when students are fetched)
 student_phones = {}
 
@@ -251,6 +254,14 @@ try:
                 synced_student_ids.add(safe_sid)
                 # Cache the name so we can send it on log_attendance
                 student_names[safe_sid] = s.get("first_name", "")
+                # NEW: cache last name too so SMS can say "Last, First"
+                last_name_val = (
+                    s.get("last_name")
+                    or s.get("surname")
+                    or s.get("family_name")
+                    or ""
+                )
+                student_last_names[safe_sid] = str(last_name_val).strip()
                 # Cache the phone number for SMS notifications
                 phone_val = s.get("phone") or s.get("contact_number") or s.get("phone_number") or ""
                 student_phones[safe_sid] = str(phone_val).strip()
@@ -603,6 +614,22 @@ def _get_student_display_name(student_id):
         return f"{first} ({student_id})"
     return f"Student {student_id}"
 
+def _format_sms_name(student_id):
+    """
+    Build the SMS display name in "Last, First" format, e.g. 'Gaspar, Althea Mae'.
+    Falls back gracefully if last_name or first_name is missing.
+    """
+    first = student_names.get(student_id, "").strip()
+    last = student_last_names.get(student_id, "").strip()
+
+    if last and first:
+        return f"{last}, {first}"
+    if last:
+        return last
+    if first:
+        return first
+    return f"Student {student_id}"
+
 def _student_image_url(student_id):
     """Return a URL that serves the student's face image, or empty string."""
     if student_id and student_id in student_images:
@@ -674,6 +701,9 @@ def _send_sms_notification(student_id, status, session_val, time_str, action_tag
     Build the SMS message and send it in a background thread.
     NOW guarded by sms_sent_keys so the same student/session/action
     never receives a duplicate SMS on the same day.
+
+    Message format (matching the school example):
+      "Phronesis School: Good day. Gaspar, Althea Mae TIME IN at 7:05 AM, Dec 30, 2026."
     """
     phone = student_phones.get(student_id, "")
     if not phone:
@@ -695,9 +725,8 @@ def _send_sms_notification(student_id, status, session_val, time_str, action_tag
     sms_sent_keys.add(sms_key)
     save_scanned_cache()
 
-    # Student name: cached first_name + student_id
-    first = student_names.get(student_id, "").strip()
-    student_display = first if first else f"Student {student_id}"
+    # Student name in "Last, First" format, e.g. "Gaspar, Althea Mae"
+    student_display = _format_sms_name(student_id)
 
     # Philippine date/time string, e.g. "7:05 AM, Dec 30, 2026"
     now_dt = ph_now()
@@ -706,13 +735,13 @@ def _send_sms_notification(student_id, status, session_val, time_str, action_tag
     when_str = f"{time_part}, {date_part}"
 
     if status == "TIME_OUT":
-        msg = f"Good day. ({student_display}) TIME OUT at {when_str}"
+        msg = f"Phronesis School: Good day. {student_display} TIME OUT at {when_str}."
     elif status == "LATE":
-        msg = f"Good day. ({student_display}) LATE TIME IN at {when_str}"
+        msg = f"Phronesis School: Good day. {student_display} LATE TIME IN at {when_str}."
     elif status == "ABSENT":
-        msg = f"Good day. ({student_display}) ABSENT at {when_str}"
+        msg = f"Phronesis School: Good day. {student_display} ABSENT at {when_str}."
     else:
-        msg = f"Good day. ({student_display}) TIME IN at {when_str}"
+        msg = f"Phronesis School: Good day. {student_display} TIME IN at {when_str}."
 
     threading.Thread(target=send_philsms_sms, args=(phone, msg), daemon=True).start()
 
