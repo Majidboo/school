@@ -481,7 +481,6 @@ def open_edit_sessions_dialog():
 
 # --- INTERACTIVE BUTTON STATE & MOUSE CALLBACK ---
 # Modes: "IN" (force Time In), "OUT" (force Time Out)
-# NOTE: "AUTO" was removed per request — the scanner now uses explicit IN / OUT buttons.
 scan_modes = ["IN", "OUT"]
 scan_mode_index = 0
 button_rects = {}
@@ -760,17 +759,36 @@ INDEX_HTML = """
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Raspberry Pi Attendance Scanner</title>
 <style>
-  html, body { height: 100%; margin: 0; background: #0b0f14; color: #fff; font-family: 'Segoe UI', Arial, sans-serif; overflow: hidden; }
+  /* --- TRUE FULLSCREEN LAYOUT --- */
+  * { box-sizing: border-box; }
+  html, body {
+    height: 100%; width: 100%; margin: 0; padding: 0;
+    background: #000; color: #fff;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    overflow: hidden;
+  }
   .wrap {
-    display: flex; flex-direction: column; align-items: stretch;
-    width: 100vw; height: 100vh; box-sizing: border-box; padding: 8px; gap: 8px;
+    position: fixed;
+    inset: 0;
+    width: 100vw; height: 100vh;
+    display: flex; flex-direction: column;
+    padding: 0; gap: 0;
+    background: #000;
   }
   .video-box {
-    position: relative; flex: 1 1 auto; min-height: 0;
-    display: flex; align-items: center; justify-content: center;
-    background: #000; border: 2px solid #22303c; border-radius: 10px; overflow: hidden;
+    position: absolute;
+    inset: 0;                       /* video fills the whole screen */
+    width: 100%; height: 100%;
+    background: #000;
+    overflow: hidden;
+    z-index: 1;
   }
-  .video-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .video-box img {
+    width: 100%; height: 100%;
+    object-fit: cover;              /* fill the whole screen, no half-capture */
+    object-position: center center;
+    display: block;
+  }
 
   /* --- CENTER FACE INDICATOR (does NOT cover the top OpenCV time bar) --- */
   .face-indicator {
@@ -919,10 +937,27 @@ INDEX_HTML = """
     text-align: center; font-size: 13px; color: #7fae94; letter-spacing: 0.4px;
   }
 
+  /* --- BOTTOM CONTROLS OVERLAY (never covered, sits above video) --- */
+  .bottom-bar {
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 14px 16px 10px;
+    background: linear-gradient(180deg, rgba(0,0,0,0) 0%, rgba(0,0,0,0.78) 45%, rgba(0,0,0,0.92) 100%);
+    pointer-events: none;            /* let clicks pass unless on controls */
+  }
+  .bottom-bar .controls,
+  .bottom-bar .status {
+    pointer-events: auto;
+  }
   .controls {
-    flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 14px;
+    display: flex; flex-wrap: wrap; gap: 14px;
     justify-content: center; align-items: center;
-    position: relative; z-index: 10;
+    width: 100%;
   }
   button {
     padding: 16px 28px; font-size: 18px; font-weight: 800; border: none;
@@ -938,7 +973,8 @@ INDEX_HTML = """
   #absentBtn { background: #c0392b; }
 
   .status {
-    flex: 0 0 auto; font-size: 14px; color: #8aa; text-align: center;
+    font-size: 14px; color: #cfe9da; text-align: center;
+    text-shadow: 0 1px 3px rgba(0,0,0,0.9);
   }
   #toast {
     position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
@@ -962,13 +998,17 @@ INDEX_HTML = """
       <div class="label">ALIGN FACE HERE</div>
     </div>
   </div>
-  <div class="controls">
-    <button id="modeBtn" onclick="toggleMode()">BUTTON: TIME IN</button>
-    <button id="editBtn" onclick="openEdit()">EDIT 4 SESSIONS</button>
-    <button id="fsBtn" onclick="goFullscreen()">FULLSCREEN</button>
-    <button id="absentBtn" onclick="stopAndAbsent()">STOP & MARK ABSENT</button>
+
+  <!-- BOTTOM BUTTONS OVERLAY -->
+  <div class="bottom-bar">
+    <div class="controls">
+      <button id="modeBtn" onclick="toggleMode()">BUTTON: TIME IN</button>
+      <button id="editBtn" onclick="openEdit()">EDIT 4 SESSIONS</button>
+      <button id="fsBtn" onclick="goFullscreen()">FULLSCREEN</button>
+      <button id="absentBtn" onclick="stopAndAbsent()">STOP & MARK ABSENT</button>
+    </div>
+    <div class="status" id="status">Loading status...</div>
   </div>
-  <div class="status" id="status">Loading status...</div>
 </div>
 
 <!-- FULLSCREEN STUDENT RESULT OVERLAY -->
@@ -1240,9 +1280,22 @@ setInterval(() => {
     .catch(() => {});
 }, 1000);
 
-// Try to enter fullscreen on first user interaction
+// Try to enter fullscreen automatically on load, and again on first user interaction.
+function tryAutoFullscreen() {
+  const el = document.documentElement;
+  try {
+    if (!document.fullscreenElement) {
+      const p = (el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen).call(el);
+      if (p && p.catch) p.catch(() => {});
+    }
+  } catch (e) {}
+}
+window.addEventListener("load", () => {
+  tryAutoFullscreen();
+  setTimeout(tryAutoFullscreen, 300);
+});
 document.addEventListener("click", function once() {
-  goFullscreen();
+  tryAutoFullscreen();
   document.removeEventListener("click", once);
 }, { once: true });
 </script>
@@ -1426,8 +1479,7 @@ def _handle_recognized_face(student_id, now_dt):
     today_date_local = now_dt.strftime("%Y-%m-%d")
     session_val, is_late = get_current_session_info(now_dt)
 
-    # NOTE: "AUTO" mode was removed. Modes are only "IN" or "OUT".
-    # Determine whether this scan is Time In or Time Out
+    # Modes are only "IN" or "OUT".
     if selected_mode == "IN":
         do_time_in = True
     else:
