@@ -737,6 +737,59 @@ INDEX_HTML = """
   }
   .video-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
 
+  /* --- CENTER FACE INDICATOR (does NOT cover the top OpenCV time bar) --- */
+  .face-indicator {
+    position: absolute;
+    left: 50%;
+    top: calc(50% + 18px);          /* nudged below the 36px OpenCV top bar */
+    transform: translate(-50%, -50%);
+    width: min(46vmin, 380px);
+    height: min(46vmin, 380px);
+    pointer-events: none;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: opacity 0.25s ease;
+  }
+  .face-indicator .corner {
+    position: absolute;
+    width: 46px; height: 46px;
+    border: 4px solid #3ddc84;
+    border-radius: 10px;
+    box-shadow: 0 0 18px rgba(61, 220, 132, 0.55);
+  }
+  .face-indicator .corner.tl { top: 0; left: 0; border-right: none; border-bottom: none; border-top-left-radius: 18px; }
+  .face-indicator .corner.tr { top: 0; right: 0; border-left: none; border-bottom: none; border-top-right-radius: 18px; }
+  .face-indicator .corner.bl { bottom: 0; left: 0; border-right: none; border-top: none; border-bottom-left-radius: 18px; }
+  .face-indicator .corner.br { bottom: 0; right: 0; border-left: none; border-top: none; border-bottom-right-radius: 18px; }
+  .face-indicator .ring {
+    width: 62%; height: 62%;
+    border: 3px dashed rgba(61, 220, 132, 0.75);
+    border-radius: 50%;
+    animation: facePulse 1.8s ease-in-out infinite;
+  }
+  .face-indicator .label {
+    position: absolute;
+    bottom: -34px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(0, 0, 0, 0.55);
+    color: #9fe3b8;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(61, 220, 132, 0.35);
+    white-space: nowrap;
+  }
+  @keyframes facePulse {
+    0%, 100% { transform: scale(0.96); opacity: 0.85; }
+    50%      { transform: scale(1.04); opacity: 1; }
+  }
+  .face-indicator.hidden { opacity: 0; }
+
   /* --- FULLSCREEN STUDENT RESULT OVERLAY --- */
   #resultOverlay {
     position: fixed; inset: 0; z-index: 200;
@@ -847,6 +900,7 @@ INDEX_HTML = """
   #editBtn { background: #a05014; }
   #fsBtn { background: #333; }
   #absentBtn { background: #c0392b; }
+  #faceToggleBtn { background: #2b6f4f; }
 
   .status {
     flex: 0 0 auto; font-size: 13px; color: #8aa; text-align: center;
@@ -862,12 +916,23 @@ INDEX_HTML = """
 <div class="wrap">
   <div class="video-box">
     <img id="stream" src="/video_feed" alt="Camera stream">
+
+    <!-- CENTER FACE INDICATOR (nice UI, does not cover the top time bar) -->
+    <div id="faceIndicator" class="face-indicator" aria-hidden="true">
+      <div class="corner tl"></div>
+      <div class="corner tr"></div>
+      <div class="corner bl"></div>
+      <div class="corner br"></div>
+      <div class="ring"></div>
+      <div class="label">ALIGN FACE HERE</div>
+    </div>
   </div>
   <div class="controls">
     <button id="modeBtn" onclick="toggleMode()">MODE: AUTO IN/OUT</button>
     <button id="editBtn" onclick="openEdit()">EDIT 4 SESSIONS</button>
     <button id="fsBtn" onclick="goFullscreen()">FULLSCREEN</button>
     <button id="absentBtn" onclick="stopAndAbsent()">STOP & MARK ABSENT</button>
+    <button id="faceToggleBtn" onclick="toggleFaceIndicator()">FACE GUIDE: ON</button>
   </div>
   <div class="status" id="status">Loading status...</div>
 </div>
@@ -929,6 +994,7 @@ let currentMode = "AUTO";
 let overlayHideTimer = null;
 let lastScanTimestamp = 0;
 let serverPhTime = "";
+let faceIndicatorVisible = true;
 
 function showToast(msg) {
   const t = document.getElementById("toast");
@@ -956,6 +1022,24 @@ function toggleMode() {
       btn.textContent = d.mode === "AUTO" ? "MODE: AUTO IN/OUT"
         : (d.mode === "IN" ? "BUTTON: TIME IN" : "BUTTON: TIME OUT");
     });
+}
+
+// --- FACE GUIDE INDICATOR TOGGLE ---
+function setFaceIndicator(show) {
+  faceIndicatorVisible = !!show;
+  const ind = document.getElementById("faceIndicator");
+  if (!ind) return;
+  if (faceIndicatorVisible) {
+    ind.classList.remove("hidden");
+  } else {
+    ind.classList.add("hidden");
+  }
+  const btn = document.getElementById("faceToggleBtn");
+  if (btn) btn.textContent = "FACE GUIDE: " + (faceIndicatorVisible ? "ON" : "OFF");
+}
+
+function toggleFaceIndicator() {
+  setFaceIndicator(!faceIndicatorVisible);
 }
 
 function openEdit() {
@@ -1113,6 +1197,9 @@ function updateClock() {
 
 setInterval(updateClock, 1000);
 updateClock();
+
+// Show the face guide by default once the page loads
+setFaceIndicator(true);
 
 // Poll status + last scan every 1 second
 setInterval(() => {
