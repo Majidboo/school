@@ -1316,7 +1316,8 @@ def api_set_sessions():
 def api_mark_absent():
     """
     Mark every student who was NOT scanned today as ABSENT.
-    Skips students already completed today, and guards SMS via sms_sent_keys.
+    FIXED: SMS is now ALWAYS attempted for each missing student
+    (deduped by sms_sent_keys), regardless of already_completed flags.
     """
     now_dt = ph_now()
     curr_sess, _ = get_current_session_info(now_dt)
@@ -1352,17 +1353,23 @@ def api_mark_absent():
                         print(f"[ABSENT] {sid} -> already completed today")
                     else:
                         marked_count += 1
-                        # Only send SMS if this was a fresh mark
-                        _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str, action_tag="ABSENT")
+                    # FIXED: ALWAYS send ABSENT SMS (deduped by sms_sent_keys)
+                    _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str, action_tag="ABSENT")
                 else:
                     failed_count += 1
+                    # Even if the PHP returned an error, still try to send the ABSENT SMS
+                    # (the student is missing from scanning; parent should be notified).
+                    _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str, action_tag="ABSENT")
                 print(f"[ABSENT] {sid} -> {res.get('message')}")
             except ValueError:
                 failed_count += 1
                 print(f"[ABSENT] {sid} -> non-JSON response")
+                _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str, action_tag="ABSENT")
         except Exception as e:
             failed_count += 1
             print(f"[ABSENT] {sid} -> API error: {e}")
+            # Even on API error, still notify the parent
+            _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str, action_tag="ABSENT")
 
     save_scanned_cache()
 
