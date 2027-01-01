@@ -113,6 +113,8 @@ def make_api_request(url, data):
 checked_in_students = set()
 timed_out_students = set()
 completed_scan_keys = set()
+# NEW: track SMS sent keys so we never send the same SMS twice
+sms_sent_keys = set()
 CACHE_FILE = "scanned_cache.json"
 today_date = ph_date_now()
 
@@ -134,19 +136,21 @@ def save_scanned_cache():
                 "checked_in": list(checked_in_students),
                 "timed_out": list(timed_out_students),
                 "completed_scan_keys": list(completed_scan_keys),
+                "sms_sent_keys": list(sms_sent_keys),
             }, f)
     except Exception as e:
         print(f"[WARN] Could not save local cache: {e}")
 
 # Helper function to sync attendance from database and reflect deleted records
 def sync_attendance_from_api(quiet=False):
-    global checked_in_students, timed_out_students, completed_scan_keys, today_date
+    global checked_in_students, timed_out_students, completed_scan_keys, today_date, sms_sent_keys
     current_day = ph_date_now()
     if current_day != today_date:
         today_date = current_day
         checked_in_students = set()
         timed_out_students = set()
         completed_scan_keys = set()
+        sms_sent_keys = set()
         save_scanned_cache()
 
     api_attendance_synced = False
@@ -166,19 +170,32 @@ def sync_attendance_from_api(quiet=False):
                 status_val = str(record.get("status", "")).upper()
                 sess_val = str(record.get("session", "")).upper().strip()
                 time_out_val = record.get("time_out")
+                completed_val = int(record.get("completed", 0) or 0)
+                already_completed_val = bool(record.get("already_completed", False))
 
                 if s_id:
-                    # If there is a time_out value, they have timed out
-                    if time_out_val and str(time_out_val).strip().lower() not in ("", "n/a", "null"):
+                    has_time_out = (
+                        time_out_val
+                        and str(time_out_val).strip().lower() not in ("", "n/a", "null", "0000-00-00 00:00:00")
+                    )
+                    is_completed = has_time_out or completed_val == 1 or already_completed_val or status_val == "ABSENT"
+
+                    if is_completed:
+                        # Student is done for today -> both checked-in and timed-out state
                         new_timed_out.add(s_id)
                         new_checked_in.add(s_id)
                         if sess_val:
                             new_completed_keys.add(f"{today_date}:{s_id}:{sess_val}:OUT")
                             new_completed_keys.add(f"{today_date}:{s_id}:{sess_val}:IN")
+                        # Mark SMS as already sent for both actions so we never re-send
+                        if sess_val:
+                            sms_sent_keys.add(f"{today_date}:{s_id}:{sess_val}:IN")
+                            sms_sent_keys.add(f"{today_date}:{s_id}:{sess_val}:OUT")
                     else:
                         new_checked_in.add(s_id)
                         if sess_val:
                             new_completed_keys.add(f"{today_date}:{s_id}:{sess_val}:IN")
+                            sms_sent_keys.add(f"{today_date}:{s_id}:{sess_val}:IN")
 
             checked_in_students = new_checked_in
             timed_out_students = new_timed_out
@@ -198,6 +215,7 @@ def sync_attendance_from_api(quiet=False):
                     checked_in_students = set(cache_data.get("checked_in", []))
                     timed_out_students = set(cache_data.get("timed_out", []))
                     completed_scan_keys = set(cache_data.get("completed_scan_keys", []))
+                    sms_sent_keys = set(cache_data.get("sms_sent_keys", []))
                     if not quiet:
                         print(f"[INFO] Loaded local cache for today: {len(checked_in_students)} checked-in, {len(timed_out_students)} timed-out.")
         except Exception as e:
@@ -564,6 +582,7 @@ last_scan_info = {
     "time_in": "",
     "time_out": "",
     "timestamp": 0.0,
+    "already_done": False,
 }
 
 # --- SMOOTH SCANNING: BACKGROUND RECOGNITION + FACE CACHE ---
@@ -650,20 +669,31 @@ def send_philsms_sms(phone_number, message):
         return False
 
 
-def _send_sms_notification(student_id, status, session_val, time_str):
+def _send_sms_notification(student_id, status, session_val, time_str, action_tag=None):
     """
     Build the SMS message and send it in a background thread.
-
-    Message format (per student request):
-      - TIME IN / PRESENT: "Good day. (Student Name) TIME IN at 7:05 AM, Dec 30, 2026"
-      - LATE:              "Good day. (Student Name) LATE TIME IN at 7:05 AM, Dec 30, 2026"
-      - TIME OUT:          "Good day. (Student Name) TIME OUT at 9:05 AM, Dec 30, 2026"
-      - ABSENT:            "Good day. (Student Name) ABSENT at 7:05 AM, Dec 30, 2026"
+    NOW guarded by sms_sent_keys so the same student/session/action
+    never receives a duplicate SMS on the same day.
     """
     phone = student_phones.get(student_id, "")
     if not phone:
         print(f"[SMS] No phone cached for student {student_id}, skipping SMS.")
         return
+
+    # Determine the SMS dedup key
+    if action_tag is None:
+        if status == "TIME_OUT":
+            action_tag = "OUT"
+        elif status == "ABSENT":
+            action_tag = "ABSENT"
+        else:
+            action_tag = "IN"
+    sms_key = f"{today_date}:{student_id}:{session_val}:{action_tag}"
+    if sms_key in sms_sent_keys:
+        print(f"[SMS] Already sent {sms_key}, skipping duplicate SMS.")
+        return
+    sms_sent_keys.add(sms_key)
+    save_scanned_cache()
 
     # Student name: cached first_name + student_id
     first = student_names.get(student_id, "").strip()
@@ -671,7 +701,6 @@ def _send_sms_notification(student_id, status, session_val, time_str):
 
     # Philippine date/time string, e.g. "7:05 AM, Dec 30, 2026"
     now_dt = ph_now()
-    # Convert 12-hour + remove leading zero on hour to match "7:05 AM" style
     time_part = now_dt.strftime("%I:%M %p").lstrip("0")
     date_part = now_dt.strftime("%b %d, %Y")
     when_str = f"{time_part}, {date_part}"
@@ -683,7 +712,6 @@ def _send_sms_notification(student_id, status, session_val, time_str):
     elif status == "ABSENT":
         msg = f"Good day. ({student_display}) ABSENT at {when_str}"
     else:
-        # PRESENT / default TIME IN
         msg = f"Good day. ({student_display}) TIME IN at {when_str}"
 
     threading.Thread(target=send_philsms_sms, args=(phone, msg), daemon=True).start()
@@ -716,7 +744,7 @@ INDEX_HTML = """
     background: radial-gradient(circle at 50% 30%, #123a26 0%, #07130d 60%, #000 100%);
     padding: 24px; box-sizing: border-box;
     animation: fadeIn 0.35s ease-out;
-    pointer-events: none;  /* allow clicks on controls underneath */
+    pointer-events: none;
   }
   #resultOverlay.visible { pointer-events: auto; }
   @keyframes fadeIn { from { opacity: 0; transform: scale(0.97); } to { opacity: 1; transform: scale(1); } }
@@ -763,6 +791,7 @@ INDEX_HTML = """
   #resultOverlay .badge.LATE { background: #d98a00; color: #1a1200; }
   #resultOverlay .badge.TIME_OUT { background: #b02a2a; color: #fff; }
   #resultOverlay .badge.ABSENT { background: #6c757d; color: #fff; }
+  #resultOverlay .badge.ALREADY_DONE { background: #6c757d; color: #fff; }
   #resultOverlay .session-chip {
     padding: 8px 18px; border-radius: 999px; font-size: 16px; font-weight: 700;
     background: rgba(255,255,255,0.1); color: #cfe9da; border: 1px solid rgba(255,255,255,0.18);
@@ -789,6 +818,14 @@ INDEX_HTML = """
   #resultOverlay .time-card.in .value { color: #6ef0a0; }
   #resultOverlay .time-card.out .value { color: #ff8a8a; }
 
+  #resultOverlay .already-done-box {
+    display: none; margin-top: 6px;
+    background: rgba(108,117,125,0.25);
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 18px; padding: 18px 22px;
+    font-size: 20px; font-weight: 700; color: #ffd7a8;
+  }
+
   #resultOverlay .footer {
     position: absolute; bottom: 18px; left: 0; right: 0;
     text-align: center; font-size: 13px; color: #7fae94; letter-spacing: 0.4px;
@@ -797,7 +834,7 @@ INDEX_HTML = """
   .controls {
     flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 10px;
     justify-content: center; align-items: center;
-    position: relative; z-index: 10;  /* stay above overlays while hidden */
+    position: relative; z-index: 10;
   }
   button {
     padding: 10px 16px; font-size: 14px; font-weight: bold; border: none;
@@ -854,7 +891,7 @@ INDEX_HTML = """
         <span class="badge PRESENT" id="roBadge">PRESENT</span>
         <span class="session-chip" id="roSession"></span>
       </div>
-      <div class="times">
+      <div class="times" id="roTimes">
         <div class="time-card in">
           <div class="label">Time In</div>
           <div class="value" id="roIn">—</div>
@@ -863,6 +900,9 @@ INDEX_HTML = """
           <div class="label">Time Out</div>
           <div class="value" id="roOut">—</div>
         </div>
+      </div>
+      <div class="already-done-box" id="roAlreadyDone">
+        Already done attendance for today.
       </div>
     </div>
   </div>
@@ -1011,16 +1051,28 @@ function showResultOverlay(info) {
   const sessEl = document.getElementById("roSession");
   const inEl = document.getElementById("roIn");
   const outEl = document.getElementById("roOut");
+  const timesEl = document.getElementById("roTimes");
+  const alreadyBox = document.getElementById("roAlreadyDone");
 
   nameEl.textContent = info.name || ("Student " + info.student_id);
   idEl.textContent = "ID: " + (info.student_id || "—");
 
-  badge.textContent = info.status || "";
-  badge.className = "badge " + (info.status || "PRESENT");
-  sessEl.textContent = info.session ? ("Session: " + info.session) : "";
+  const isAlreadyDone = !!info.already_done;
+  if (isAlreadyDone) {
+    badge.textContent = "ALREADY DONE";
+    badge.className = "badge ALREADY_DONE";
+    timesEl.style.display = "none";
+    alreadyBox.style.display = "block";
+  } else {
+    badge.textContent = info.status || "";
+    badge.className = "badge " + (info.status || "PRESENT");
+    timesEl.style.display = "flex";
+    alreadyBox.style.display = "none";
+    inEl.textContent = info.time_in || "—";
+    outEl.textContent = info.time_out || "—";
+  }
 
-  inEl.textContent = info.time_in || "—";
-  outEl.textContent = info.time_out || "—";
+  sessEl.textContent = info.session ? ("Session: " + info.session) : "";
 
   if (info.image_url) {
     img.src = info.image_url + "?t=" + Date.now();
@@ -1040,7 +1092,6 @@ function showResultOverlay(info) {
 }
 
 // Use the server-provided PH time (12-hour format) for the overlay clock.
-// Falls back to the browser's own PH conversion if the server hasn't responded yet.
 function updateClock() {
   const el = document.getElementById("roClock");
   if (!el) return;
@@ -1092,7 +1143,7 @@ setInterval(() => {
     .catch(() => {});
 }, 1000);
 
-// Try to enter fullscreen on first user interaction (browsers block auto-fullscreen)
+// Try to enter fullscreen on first user interaction
 document.addEventListener("click", function once() {
   goFullscreen();
   document.removeEventListener("click", once);
@@ -1197,13 +1248,12 @@ def api_set_sessions():
     return jsonify({"status": "success", "message": "Sessions updated."})
 
 
-# --- NEW: STOP & MARK ABSENT FOR UNSCANNED STUDENTS ---
+# --- STOP & MARK ABSENT FOR UNSCANNED STUDENTS ---
 @app.route("/api/mark_absent", methods=["POST"])
 def api_mark_absent():
     """
     Mark every student who was NOT scanned today as ABSENT.
-    Sends log_attendance with status=ABSENT for each missing student.
-    Also sends an SMS notification (with ABSENT word).
+    Skips students already completed today, and guards SMS via sms_sent_keys.
     """
     now_dt = ph_now()
     curr_sess, _ = get_current_session_info(now_dt)
@@ -1215,6 +1265,7 @@ def api_mark_absent():
 
     marked_count = 0
     failed_count = 0
+    already_count = 0
 
     for sid in missing_ids:
         checked_in_students.add(sid)
@@ -1233,7 +1284,13 @@ def api_mark_absent():
             try:
                 res = resp.json()
                 if res.get("status") == "success":
-                    marked_count += 1
+                    if res.get("already_completed") or res.get("already_logged"):
+                        already_count += 1
+                        print(f"[ABSENT] {sid} -> already completed today")
+                    else:
+                        marked_count += 1
+                        # Only send SMS if this was a fresh mark
+                        _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str, action_tag="ABSENT")
                 else:
                     failed_count += 1
                 print(f"[ABSENT] {sid} -> {res.get('message')}")
@@ -1244,8 +1301,6 @@ def api_mark_absent():
             failed_count += 1
             print(f"[ABSENT] {sid} -> API error: {e}")
 
-        _send_sms_notification(sid, "ABSENT", curr_sess, scan_time_str)
-
     save_scanned_cache()
 
     return jsonify({
@@ -1254,12 +1309,13 @@ def api_mark_absent():
         "marked_count": marked_count,
         "present_count": len(already_present),
         "failed_count": failed_count,
+        "already_count": already_count,
         "missing_ids": missing_ids,
     })
 
 
 def _handle_recognized_face(student_id, now_dt):
-    """Process a recognized face: update state, log attendance, update overlay info."""
+    """Process a recognized face: check DB first, then log attendance only if not done."""
     global last_scan_info, scan_done_banner, scan_done_banner_until
 
     selected_mode = scan_modes[scan_mode_index]
@@ -1294,62 +1350,95 @@ def _handle_recognized_face(student_id, now_dt):
     scan_time_str = now_dt.strftime("%I:%M:%S %p")
 
     if do_time_in:
-        checked_in_students.add(student_id)
-        timed_out_students.discard(student_id)
         status = "LATE" if is_late else "PRESENT"
-        print(f"[MATCH FOUND - TIME IN ({session_val})] Student ID: {student_id} ({status}) at {scan_time_str}. Sending to website API...")
+        print(f"[MATCH FOUND - TIME IN ({session_val})] Student ID: {student_id} ({status}) at {scan_time_str}.")
     else:
-        timed_out_students.add(student_id)
-        checked_in_students.add(student_id)
         status = "TIME_OUT"
-        print(f"[MATCH FOUND - TIME OUT ({session_val})] Student ID: {student_id} at {scan_time_str}. Sending to website API...")
+        print(f"[MATCH FOUND - TIME OUT ({session_val})] Student ID: {student_id} at {scan_time_str}.")
 
-    completed_scan_keys.add(scan_key)
-    save_scanned_cache()
-
-    scan_done_banner = f"SCAN DONE: Student {student_id} ({status} - {session_val})"
-    scan_done_banner_until = time.time() + 4.0
-
-    prev = dict(last_scan_info)
-    if prev.get("student_id") == student_id and prev.get("session") == session_val:
-        time_in_val = prev.get("time_in") or (scan_time_str if do_time_in else "")
-        time_out_val = scan_time_str if not do_time_in else prev.get("time_out") or ""
-    else:
-        time_in_val = scan_time_str if do_time_in else ""
-        time_out_val = scan_time_str if not do_time_in else ""
-
-    last_scan_info = {
-        "student_id": student_id,
-        "name": _get_student_display_name(student_id),
-        "status": status,
-        "session": session_val,
-        "time_in": time_in_val,
-        "time_out": time_out_val,
-        "timestamp": time.time(),
-    }
-
-    def _send_log():
+    def _send_log_and_handle_response():
+        """Send to PHP API; only update state + SMS if the server did NOT say already_completed."""
+        global last_scan_info, scan_done_banner, scan_done_banner_until
+        payload = {
+            "action": "log_attendance",
+            "student_id": student_id,
+            "status": status,
+            "session": session_val,
+            "sname": student_names.get(student_id, ""),
+        }
         try:
-            payload = {
-                "action": "log_attendance",
-                "student_id": student_id,
-                "status": status,
-                "session": session_val,
-                "sname": student_names.get(student_id, ""),
-            }
             resp = make_api_request(API_URL, payload)
             print(f"[DEBUG] Attendance HTTP: {resp.status_code}")
             try:
                 res = resp.json()
-                print(f"[API RESPONSE]: {res.get('message')}")
             except ValueError:
                 print("[API ERROR]: Server returned non-JSON (Bypass failed or blocked).")
+                return
+
+            print(f"[API RESPONSE]: {res.get('message')}")
+
+            already = bool(res.get("already_completed")) or bool(res.get("already_logged"))
+            if res.get("status") == "error" and already:
+                # Already done / already checked in -> DO NOT send SMS, show ALREADY DONE
+                completed_scan_keys.add(scan_key)
+                save_scanned_cache()
+                scan_done_banner = f"ALREADY DONE: Student {student_id}"
+                scan_done_banner_until = time.time() + 4.0
+
+                prev = dict(last_scan_info)
+                last_scan_info = {
+                    "student_id": student_id,
+                    "name": _get_student_display_name(student_id),
+                    "status": "ALREADY_DONE",
+                    "session": session_val,
+                    "time_in": prev.get("time_in", "") if prev.get("student_id") == student_id else "",
+                    "time_out": prev.get("time_out", "") if prev.get("student_id") == student_id else "",
+                    "timestamp": time.time(),
+                    "already_done": True,
+                }
+                print(f"[ALREADY DONE] Student {student_id} already completed today; SMS skipped.")
+                return
+
+            # Server accepted the log
+            if do_time_in:
+                checked_in_students.add(student_id)
+                timed_out_students.discard(student_id)
+            else:
+                timed_out_students.add(student_id)
+                checked_in_students.add(student_id)
+
+            completed_scan_keys.add(scan_key)
+            save_scanned_cache()
+
+            scan_done_banner = f"SCAN DONE: Student {student_id} ({status} - {session_val})"
+            scan_done_banner_until = time.time() + 4.0
+
+            prev = dict(last_scan_info)
+            if prev.get("student_id") == student_id and prev.get("session") == session_val:
+                time_in_val = prev.get("time_in") or (scan_time_str if do_time_in else "")
+                time_out_val = scan_time_str if not do_time_in else prev.get("time_out") or ""
+            else:
+                time_in_val = scan_time_str if do_time_in else ""
+                time_out_val = scan_time_str if not do_time_in else ""
+
+            last_scan_info = {
+                "student_id": student_id,
+                "name": _get_student_display_name(student_id),
+                "status": status,
+                "session": session_val,
+                "time_in": time_in_val,
+                "time_out": time_out_val,
+                "timestamp": time.time(),
+                "already_done": False,
+            }
+
+            # Send SMS only after a fresh, successful log
+            _send_sms_notification(student_id, status, session_val, scan_time_str, action_tag=action_tag)
+
         except Exception as api_err:
             print(f"[API ERROR]: {api_err}")
 
-    threading.Thread(target=_send_log, daemon=True).start()
-
-    _send_sms_notification(student_id, status, session_val, scan_time_str)
+    threading.Thread(target=_send_log_and_handle_response, daemon=True).start()
 
 
 def process_frame(frame):
