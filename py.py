@@ -870,7 +870,7 @@ INDEX_HTML = """
   }
   #resultOverlay .photo-wrap {
     position: relative;
-    width: min(42vw, 460px); height: min(42vw, 460px);
+    width: min(30vw, 320px); height: min(30vw, 320px);   /* SMALLER PICTURE */
     border-radius: 24px; overflow: hidden;
     border: 5px solid #2ecc71;
     box-shadow: 0 0 60px rgba(46, 204, 113, 0.55), 0 0 0 10px rgba(46,204,113,0.12);
@@ -882,10 +882,10 @@ INDEX_HTML = """
   }
   #resultOverlay .details { display: flex; flex-direction: column; gap: 18px; min-width: 320px; }
   #resultOverlay .student-name {
-    font-size: clamp(32px, 4.6vw, 64px); font-weight: 800; line-height: 1.05;
+    font-size: clamp(22px, 3vw, 40px); font-weight: 800; line-height: 1.05;   /* SMALLER NAME TEXT */
     color: #fff; letter-spacing: -0.5px;
   }
-  #resultOverlay .student-id { font-size: 18px; color: #9fe3b8; font-weight: 600; }
+  #resultOverlay .student-id { font-size: 14px; color: #9fe3b8; font-weight: 600; }   /* SMALLER ID TEXT */
 
   #resultOverlay .badge-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   #resultOverlay .badge {
